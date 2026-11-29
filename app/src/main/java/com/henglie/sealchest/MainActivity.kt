@@ -91,7 +91,9 @@ import com.henglie.sealchest.fs.VolumeFs
 import com.henglie.sealchest.core.AutoLock
 import com.henglie.sealchest.core.ContainerAccess
 import com.henglie.sealchest.core.ContainerIntents
+import com.henglie.sealchest.core.credentialOperation
 import com.henglie.sealchest.core.PinManager
+import com.henglie.sealchest.core.PinState
 import com.henglie.sealchest.core.Settings
 import com.henglie.sealchest.fs.MountManager
 import com.henglie.sealchest.ui.PinGateScreen
@@ -160,8 +162,26 @@ class MainActivity : AppCompatActivity() {
                 var showBrowser by remember { mutableStateOf(false) }
                 var showCreate by remember { mutableStateOf(false) }
                 // PIN 门禁：已设 PIN 则启动时先拦在 PinGateScreen，验证通过才进主界面。
-                var pinUnlocked by remember { mutableStateOf(!PinManager.isPinSet(ctx)) }
+                var pinUnlocked by remember { mutableStateOf(false) }
+                var pinState by remember { mutableStateOf<PinState?>(null) }
+                var pinRetry by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+                LaunchedEffect(pinRetry) {
+                    pinState = null
+                    pinUnlocked = false
+                    val state = withContext(Dispatchers.IO) {
+                        PinManager.state(ctx).also {
+                            if (it == PinState.UNAVAILABLE) MountManager.lock(ctx)
+                        }
+                    }
+                    pinState = state
+                    pinUnlocked = state == PinState.NOT_SET
+                }
                 val createScope = rememberCoroutineScope()
+                LaunchedEffect(pinState) {
+                    if (pinState == PinState.UNAVAILABLE) {
+                        withContext(Dispatchers.IO) { MountManager.lock(ctx) }
+                    }
+                }
                 // 建卷参数暂存：CreateVolumeScreen 采集后先存这里，再启 CreateDocument 建空文件，
                 // 拿到 URI 才真正 VolumeCreator.create。密码字节随 params，成功/失败后抹除。
                 var pendingParams by remember {
@@ -230,14 +250,21 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                if (!pinUnlocked) {
+                if (pinState == null) {
+                    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
+                } else if (pinState == PinState.UNAVAILABLE) {
+                    com.henglie.sealchest.ui.PinStorageErrorScreen(onRetry = { pinRetry++ })
+                } else if (!pinUnlocked) {
                     PinGateScreen(
                         biometricEnabled = com.henglie.sealchest.core.Settings.biometricUnlockEnabled(ctx),
                         onPinCorrect = { pinUnlocked = true },
                         onClearPin = {
-                            PinManager.clearPin(ctx)
+                            pinState = PinState.NOT_SET
                             pinUnlocked = true
                         },
+                        onStorageError = { pinState = PinState.UNAVAILABLE; pinUnlocked = false },
                     )
                 } else if (showCreate) {
                     com.henglie.sealchest.create.CreateVolumeScreen(
@@ -504,18 +531,13 @@ private fun HomeScreen(
             val prfVal = PRF_OPTIONS[prfIndex].second
             val kfUris = keyfileUris
             scope.launch {
-                val r = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val keyfiles = kfUris.mapNotNull { kfUri ->
-                            context.contentResolver.openInputStream(kfUri)?.use { it.readBytes() }
-                        }
-                        com.henglie.sealchest.fs.VolumeHeaderTool.restoreFromEmbedded(
-                            context.contentResolver, uri, pw, pimVal, prfVal, keyfiles, rescueDest,
-                            autoRescueFile(context, uri),
-                        ).getOrThrow()
-                    }
+                val r = credentialOperation(context, pw) { inputs ->
+                    val keyfiles = inputs.read(kfUris)
+                    com.henglie.sealchest.fs.VolumeHeaderTool.restoreFromEmbedded(
+                        context.contentResolver, uri, pw, pimVal, prfVal, keyfiles, rescueDest,
+                        autoRescueFile(context, uri),
+                    ).getOrThrow()
                 }
-                pw.fill(0)
                 headerBusy = false
                 headerMsg = r.fold(
                     { context.getString(R.string.header_restore_ok) },
@@ -543,29 +565,17 @@ private fun HomeScreen(
             val newPrfVal = PRF_OPTIONS[newPrfIndex].second
             val newKfUris = newKeyfileUris
             scope.launch {
-                val r = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val oldKeyfiles = oldKfUris.mapNotNull { kfUri ->
-                            runCatching {
-                                context.contentResolver.openInputStream(kfUri)?.use { it.readBytes() }
-                            }.getOrNull()
-                        }
-                        val newKeyfiles = newKfUris.mapNotNull { kfUri ->
-                            runCatching {
-                                context.contentResolver.openInputStream(kfUri)?.use { it.readBytes() }
-                            }.getOrNull()
-                        }
-                        com.henglie.sealchest.fs.PasswordChanger.change(
-                            context.contentResolver, uri,
-                            oldPw, oldPimVal, oldPrfVal, oldKeyfiles,
-                            newPw, newPimVal, newPrfVal, newKeyfiles,
-                            rescueDest,
-                            autoRescueFile(context, uri),
-                        ).getOrThrow()
-                    }
+                val r = credentialOperation(context, oldPw, newPw) { inputs ->
+                    val oldKeyfiles = inputs.read(oldKfUris)
+                    val newKeyfiles = inputs.read(newKfUris)
+                    com.henglie.sealchest.fs.PasswordChanger.change(
+                        context.contentResolver, uri,
+                        oldPw, oldPimVal, oldPrfVal, oldKeyfiles,
+                        newPw, newPimVal, newPrfVal, newKeyfiles,
+                        rescueDest,
+                        autoRescueFile(context, uri),
+                    ).getOrThrow()
                 }
-                oldPw.fill(0)
-                newPw.fill(0)
                 changePwdBusy = false
                 changePwdMsg = r.fold(
                     { context.getString(R.string.change_pwd_ok) },
@@ -598,23 +608,16 @@ private fun HomeScreen(
             val newTotalBytes = (expandSizeMb.toLongOrNull() ?: 0L) * 1024L * 1024L
             val newDataAreaSize = newTotalBytes - 2L * 131072L
             scope.launch {
-                val r = withContext(Dispatchers.IO) {
-                    runCatching {
-                        require(newDataAreaSize > 0) { context.getString(R.string.expand_volume_too_small) }
-                        val keyfiles = kfUris.mapNotNull { kfUri ->
-                            runCatching {
-                                context.contentResolver.openInputStream(kfUri)?.use { it.readBytes() }
-                            }.getOrNull()
-                        }
-                        com.henglie.sealchest.fs.VolumeExpander.expand(
-                            context.contentResolver, uri,
-                            pw, pimVal, prfVal, keyfiles,
-                            newDataAreaSize, rescueDest,
-                            autoRescueFile(context, uri),
-                        ).getOrThrow()
-                    }
+                val r = credentialOperation(context, pw) { inputs ->
+                    require(newDataAreaSize > 0) { context.getString(R.string.expand_volume_too_small) }
+                    val keyfiles = inputs.read(kfUris)
+                    com.henglie.sealchest.fs.VolumeExpander.expand(
+                        context.contentResolver, uri,
+                        pw, pimVal, prfVal, keyfiles,
+                        newDataAreaSize, rescueDest,
+                        autoRescueFile(context, uri),
+                    ).getOrThrow()
                 }
-                pw.fill(0)
                 expandBusy = false
                 val newTotal = r.getOrNull()?.let { it.second + 2L * 131072L }
                 expandMsg = r.fold(
@@ -636,42 +639,31 @@ private fun HomeScreen(
         val outerPimVal = pim.toIntOrNull() ?: 0
         val outerPrfVal = PRF_OPTIONS[prfIndex].second
         val outerKfUris = keyfileUris
+        val hiddenKfUris = hiddenKeyfileUris
         val hiddenPw = hiddenPassword.toByteArray(Charsets.UTF_8)
         val hiddenPimVal = hiddenPimText.toIntOrNull() ?: 0
         val eaVal = CREATE_ALGO_OPTIONS[hiddenAlgoIndex].second
         val prfVal = CREATE_PRF_OPTIONS[hiddenPrfIndex].second
         val hiddenBytes = (hiddenSizeMb.toLongOrNull() ?: 0L) * 1024L * 1024L
         scope.launch {
-            val r = withContext(Dispatchers.IO) {
-                runCatching {
-                    val outerKeyfiles = outerKfUris.mapNotNull { kfUri ->
-                        runCatching {
-                            context.contentResolver.openInputStream(kfUri)?.use { it.readBytes() }
-                        }.getOrNull()
-                    }
-                    val hiddenKfUris = hiddenKeyfileUris
-                    val hiddenKeyfiles = hiddenKfUris.mapNotNull { kfUri ->
-                        runCatching {
-                            context.contentResolver.openInputStream(kfUri)?.use { it.readBytes() }
-                        }.getOrNull()
-                    }
-                    com.henglie.sealchest.fs.HiddenVolumeCreator.create(
-                        resolver = context.contentResolver,
-                        containerUri = uri,
-                        outerPassword = outerPw,
-                        outerPim = outerPimVal,
-                        outerPrf = outerPrfVal,
-                        outerKeyfiles = outerKeyfiles,
-                        hiddenPassword = hiddenPw,
-                        hiddenPim = hiddenPimVal,
-                        hiddenKeyfiles = hiddenKeyfiles,
-                        hiddenEa = eaVal,
-                        hiddenPrf = prfVal,
-                        hiddenVolumeBytes = hiddenBytes,
-                    ).getOrThrow()
-                }
+            val r = credentialOperation(context, outerPw, hiddenPw) { inputs ->
+                val outerKeyfiles = inputs.read(outerKfUris)
+                val hiddenKeyfiles = inputs.read(hiddenKfUris)
+                com.henglie.sealchest.fs.HiddenVolumeCreator.create(
+                    resolver = context.contentResolver,
+                    containerUri = uri,
+                    outerPassword = outerPw,
+                    outerPim = outerPimVal,
+                    outerPrf = outerPrfVal,
+                    outerKeyfiles = outerKeyfiles,
+                    hiddenPassword = hiddenPw,
+                    hiddenPim = hiddenPimVal,
+                    hiddenKeyfiles = hiddenKeyfiles,
+                    hiddenEa = eaVal,
+                    hiddenPrf = prfVal,
+                    hiddenVolumeBytes = hiddenBytes,
+                ).getOrThrow()
             }
-            outerPw.fill(0); hiddenPw.fill(0)
             createHiddenBusy = false
             createHiddenMsg = r.fold(
                 { context.getString(R.string.create_hidden_ok) },
@@ -1251,21 +1243,13 @@ private fun HomeScreen(
                             val prfVal = PRF_OPTIONS[prfIndex].second
                             val kfUris = keyfileUris
                             scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        // keyfile 内容当次读入内存（各截断至 1 MiB 由 KeyfileMixer 处理）。
-                                        val keyfiles = kfUris.mapNotNull { kfUri ->
-                                            runCatching {
-                                                context.contentResolver.openInputStream(kfUri)
-                                                    ?.use { it.readBytes() }
-                                            }.getOrNull()
-                                        }
-                                        MountManager.unlock(
-                                            context, uri, pickedName, pw, pimVal, prfVal, mountWritable, keyfiles
-                                        )
-                                    }
+                                val result = credentialOperation(context, pw) { inputs ->
+                                    // 逐项严格读取最多 1 MiB；失败即停止，操作完成后统一擦除。
+                                    val keyfiles = inputs.read(kfUris)
+                                    MountManager.unlock(
+                                        context, uri, pickedName, pw, pimVal, prfVal, mountWritable, keyfiles
+                                    )
                                 }
-                                pw.fill(0)
                                 unlocking = false
                                 result.onSuccess {
                                     password = ""

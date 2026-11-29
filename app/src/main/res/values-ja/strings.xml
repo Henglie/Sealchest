@@ -357,4 +357,9 @@
     <string name="container_switch_title">別のコンテナを開きますか？</string>
     <string name="container_switch_message">現在のコンテナをロックします。受信したファイルを選び、パスワード入力に進みますか？</string>
     <string name="container_checking">ファイルへのアクセスを確認中…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">キーファイル %1$d が空か読み取れません。操作を停止しました。必要なキーファイルをすべて選び直してください。</string>
+    <string name="pin_storage_unavailable">PIN 保護を利用できません</string>
+    <string name="pin_storage_error">PIN データを読み取りまたは保存できず、操作の成功を確認できませんでした。再試行するか、アプリを再起動してください。PIN は自動的にリセットされません。</string>
+    <string name="pin_retry">再試行</string>
 </resources>

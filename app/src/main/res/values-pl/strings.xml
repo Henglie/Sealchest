@@ -357,4 +357,9 @@
     <string name="container_switch_title">Otworzyć inny kontener?</string>
     <string name="container_switch_message">Bieżący kontener zostanie zablokowany. Kontynuować z otrzymanym plikiem i podać jego hasło?</string>
     <string name="container_checking">Sprawdzanie dostępu…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">Plik klucza %1$d jest pusty lub nieczytelny. Operacja została zatrzymana; wybierz ponownie wszystkie wymagane pliki kluczy.</string>
+    <string name="pin_storage_unavailable">Ochrona PIN niedostępna</string>
+    <string name="pin_storage_error">Nie można odczytać ani zapisać danych PIN. Operacja nie została potwierdzona. Spróbuj ponownie lub uruchom aplikację ponownie. PIN nie zostanie automatycznie zresetowany.</string>
+    <string name="pin_retry">Spróbuj ponownie</string>
 </resources>

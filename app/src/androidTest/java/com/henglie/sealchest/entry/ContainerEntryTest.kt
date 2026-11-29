@@ -153,6 +153,41 @@ class ContainerEntryTest {
         assertFalse(allText(instrumentation.uiAutomation.rootInActiveWindow).contains("behind-pin.hc"))
     }
 
+    @Test fun corruptPinStorageBlocksExternalEntryAndSupportsRetryAfterRepair() {
+        PinManager.setPin(app, "591824")
+        pinCreated = true
+        val master = androidx.security.crypto.MasterKey.Builder(app)
+            .setKeyScheme(androidx.security.crypto.MasterKey.KeyScheme.AES256_GCM).build()
+        val preferences = androidx.security.crypto.EncryptedSharedPreferences.create(
+            app, "sealchest_pin", master,
+            androidx.security.crypto.EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            androidx.security.crypto.EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+        val original = preferences.getString("pin_salt", null)
+        try {
+            assertTrue(preferences.edit().putString("pin_salt", "broken").commit())
+            assertEquals(com.henglie.sealchest.core.PinState.UNAVAILABLE, PinManager.state(app))
+            send("storage-error.hc")
+            awaitText(app.getString(R.string.pin_storage_unavailable))
+            assertFalse(allText(instrumentation.uiAutomation.rootInActiveWindow).contains("storage-error.hc"))
+            assertTrue(preferences.edit().putString("pin_salt", original).commit())
+            fun clickRetry(node: AccessibilityNodeInfo?): Boolean {
+                if (node == null) return false
+                if (node.text?.toString() == app.getString(R.string.pin_retry)) {
+                    if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                    return node.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+                }
+                for (i in 0 until node.childCount) if (clickRetry(node.getChild(i))) return true
+                return false
+            }
+            assertTrue(clickRetry(instrumentation.uiAutomation.rootInActiveWindow))
+            awaitText("清除 PIN")
+            assertFalse(allText(instrumentation.uiAutomation.rootInActiveWindow).contains("storage-error.hc"))
+        } finally {
+            assertTrue(preferences.edit().putString("pin_salt", original).commit())
+        }
+    }
+
     @Test fun rejectsRemoteRawPathsAndTextOnlyShares() {
         for (value in listOf("file:///data/data/private/file", "https://example.org/file", "content:/missing-authority")) {
             assertNull(ContainerIntents.fileUri(Intent(Intent.ACTION_VIEW, Uri.parse(value))))

@@ -357,4 +357,9 @@
     <string name="container_switch_title">Abrir outro contêiner?</string>
     <string name="container_switch_message">O contêiner atual será bloqueado. Continuar com o arquivo recebido e inserir a senha dele?</string>
     <string name="container_checking">Verificando acesso…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">O arquivo-chave %1$d está vazio ou ilegível. A operação foi interrompida; selecione novamente todos os arquivos-chave necessários.</string>
+    <string name="pin_storage_unavailable">Proteção por PIN indisponível</string>
+    <string name="pin_storage_error">Não foi possível ler ou salvar o PIN. A operação não foi confirmada. Tente novamente ou reinicie o aplicativo. O PIN não será redefinido automaticamente.</string>
+    <string name="pin_retry">Tentar novamente</string>
 </resources>

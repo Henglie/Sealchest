@@ -29,6 +29,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import com.henglie.sealchest.R
+import com.henglie.sealchest.core.PinState
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -61,6 +64,7 @@ fun PinGateScreen(
     biometricEnabled: Boolean = false,
     onPinCorrect: () -> Unit,
     onClearPin: () -> Unit,
+    onStorageError: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -79,7 +83,15 @@ fun PinGateScreen(
             activity = act,
             title = "解锁匿匣",
             subtitle = "使用指纹 / 面部解锁 PIN 门禁",
-            onSuccess = { onPinCorrect() },
+            onSuccess = {
+                scope.launch {
+                    if (withContext(Dispatchers.IO) { PinManager.state(context) } == PinState.SET) {
+                        onPinCorrect()
+                    } else {
+                        onStorageError()
+                    }
+                }
+            },
             onError = { msg -> error = msg },
         )
     }
@@ -90,14 +102,26 @@ fun PinGateScreen(
     }
 
     // 跑一次 Argon2id 验证，结果交回调。busy 期间禁用所有输入。
-    fun verify(then: (ok: Boolean) -> Unit) {
+    fun verify(clear: Boolean = false, then: (ok: Boolean) -> Unit) {
         if (busy || pin.isEmpty()) return
         busy = true
         error = null
+        val enteredPin = pin
         scope.launch {
-            val ok = withContext(Dispatchers.IO) { PinManager.verifyPin(context, pin) }
-            busy = false
-            then(ok)
+            try {
+                val ok = withContext(Dispatchers.IO) {
+                    PinManager.verifyPin(context, enteredPin).also {
+                        if (it && clear) PinManager.clearPin(context)
+                    }
+                }
+                then(ok)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                onStorageError()
+            } finally {
+                busy = false
+            }
         }
     }
 
@@ -177,16 +201,15 @@ fun PinGateScreen(
         // 生物识别入口：启用且设备支持时显示指纹图标，点击重新弹指纹。
         // Panic 不走这里——紧急擦除必须手动输 PIN，防误触。
         if (bioAvailable) {
-            IconButton(onClick = { promptBiometric() }) {
+            IconButton(onClick = { promptBiometric() }, enabled = !busy) {
                 Icon(Icons.Filled.Fingerprint, contentDescription = "指纹解锁")
             }
         }
         // 清除 PIN：需先验证当前 PIN 才能清（防他人趁手机未锁时直接清掉门禁）。
         TextButton(
             onClick = {
-                verify { ok ->
+                verify(clear = true) { ok ->
                     if (ok) {
-                        PinManager.clearPin(context)
                         onClearPin()
                     } else {
                         error = "PIN 错误，无法清除"
@@ -197,5 +220,21 @@ fun PinGateScreen(
         ) {
             Text("清除 PIN")
         }
+    }
+}
+
+@Composable
+fun PinStorageErrorScreen(onRetry: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(Icons.Filled.Lock, contentDescription = null)
+        Text(stringResource(R.string.pin_storage_unavailable), style = MaterialTheme.typography.titleLarge)
+        Spacer(Modifier.height(16.dp))
+        Text(stringResource(R.string.pin_storage_error))
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = onRetry) { Text(stringResource(R.string.pin_retry)) }
     }
 }

@@ -357,4 +357,9 @@
     <string name="container_switch_title">Andere container openen?</string>
     <string name="container_switch_message">De huidige container wordt vergrendeld. Doorgaan met het ontvangen bestand en het wachtwoord invoeren?</string>
     <string name="container_checking">Bestandstoegang controleren…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">Sleutelbestand %1$d is leeg of onleesbaar. De bewerking is gestopt; selecteer alle vereiste sleutelbestanden opnieuw.</string>
+    <string name="pin_storage_unavailable">PIN-beveiliging niet beschikbaar</string>
+    <string name="pin_storage_error">PIN-gegevens konden niet worden gelezen of opgeslagen. De bewerking is niet bevestigd. Probeer opnieuw of herstart de app. De PIN wordt niet automatisch gereset.</string>
+    <string name="pin_retry">Opnieuw proberen</string>
 </resources>

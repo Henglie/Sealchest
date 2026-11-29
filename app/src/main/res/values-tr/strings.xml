@@ -353,4 +353,9 @@
     <string name="container_switch_title">Başka kapsayıcı açılsın mı?</string>
     <string name="container_switch_message">Geçerli kapsayıcı kilitlenecek. Gelen dosyayla devam edip parolasını girmek istiyor musunuz?</string>
     <string name="container_checking">Dosya erişimi kontrol ediliyor…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">Anahtar dosyası %1$d boş veya okunamıyor. İşlem durduruldu; gerekli tüm anahtar dosyalarını yeniden seçin.</string>
+    <string name="pin_storage_unavailable">PIN koruması kullanılamıyor</string>
+    <string name="pin_storage_error">PIN verileri okunamadı veya kaydedilemedi. İşlem doğrulanmadı. Yeniden deneyin veya uygulamayı yeniden başlatın. PIN otomatik olarak sıfırlanmayacaktır.</string>
+    <string name="pin_retry">Yeniden dene</string>
 </resources>

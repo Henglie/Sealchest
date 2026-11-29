@@ -357,4 +357,9 @@
     <string name="container_switch_title">Mở vùng chứa khác?</string>
     <string name="container_switch_message">Vùng chứa hiện tại sẽ bị khóa. Tiếp tục với tệp nhận được và nhập mật khẩu của tệp đó?</string>
     <string name="container_checking">Đang kiểm tra quyền truy cập…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">Tệp khóa %1$d trống hoặc không đọc được. Đã dừng thao tác; hãy chọn lại tất cả tệp khóa cần thiết.</string>
+    <string name="pin_storage_unavailable">Bảo vệ PIN không khả dụng</string>
+    <string name="pin_storage_error">Không thể đọc hoặc lưu dữ liệu PIN. Thao tác chưa được xác nhận. Hãy thử lại hoặc khởi động lại ứng dụng. PIN sẽ không tự động bị đặt lại.</string>
+    <string name="pin_retry">Thử lại</string>
 </resources>

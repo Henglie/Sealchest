@@ -353,4 +353,9 @@
     <string name="container_switch_title">Ouvrir un autre conteneur ?</string>
     <string name="container_switch_message">Le conteneur actuel sera verrouillé. Continuer avec le fichier reçu et saisir son mot de passe ?</string>
     <string name="container_checking">Vérification de l’accès…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">Le fichier clé %1$d est vide ou illisible. L’opération a été arrêtée ; sélectionnez à nouveau tous les fichiers clés requis.</string>
+    <string name="pin_storage_unavailable">Protection PIN indisponible</string>
+    <string name="pin_storage_error">Impossible de lire ou d’enregistrer le PIN. L’opération n’a pas été confirmée. Réessayez ou redémarrez l’application. Le PIN ne sera pas réinitialisé automatiquement.</string>
+    <string name="pin_retry">Réessayer</string>
 </resources>

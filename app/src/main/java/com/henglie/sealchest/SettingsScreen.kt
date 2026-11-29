@@ -56,6 +56,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.henglie.sealchest.core.AutoLock
 import com.henglie.sealchest.core.PinManager
+import com.henglie.sealchest.core.PinState
 import com.henglie.sealchest.core.Settings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -92,7 +93,8 @@ fun SettingsScreen(onBack: () -> Unit) {
     var defPrfIndex by remember { mutableStateOf(Settings.defaultPrfIndex(context)) }
     var currentThemeColor by remember { mutableStateOf(Settings.themeColor(context)) }
     var currentThemeMode by remember { mutableStateOf(Settings.themeMode(context)) }
-    var pinSet by remember { mutableStateOf(PinManager.isPinSet(context)) }
+    var pinState by remember { mutableStateOf(PinManager.state(context)) }
+    val pinSet = pinState == PinState.SET
     var showSetPin by remember { mutableStateOf(false) }
     var showClearPin by remember { mutableStateOf(false) }
     var biometricEnabled by remember { mutableStateOf(Settings.biometricUnlockEnabled(context)) }
@@ -231,7 +233,11 @@ fun SettingsScreen(onBack: () -> Unit) {
             // ===== PIN 门禁 =====
             SettingsCard(title = "PIN") {
                 Text(
-                    if (pinSet) "已设置：启动 app 需输入 PIN" else "未设置：启动 app 直接进入",
+                    when (pinState) {
+                        PinState.SET -> "已设置：启动 app 需输入 PIN"
+                        PinState.NOT_SET -> "未设置：启动 app 直接进入"
+                        PinState.UNAVAILABLE -> stringResource(R.string.pin_storage_error)
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -241,6 +247,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 ) {
                     OutlinedButton(
                         onClick = { showSetPin = true },
+                        enabled = pinState != PinState.UNAVAILABLE,
                         modifier = Modifier.weight(1f),
                     ) { Text(if (pinSet) "修改 PIN" else "设置 PIN") }
                     if (pinSet) {
@@ -452,18 +459,18 @@ fun SettingsScreen(onBack: () -> Unit) {
     // ---- 子对话框 ----
     if (showSetPin) {
         SetPinDialog(
-            onDismiss = { showSetPin = false },
+            onDismiss = { showSetPin = false; pinState = PinManager.state(context) },
             onDone = {
-                pinSet = PinManager.isPinSet(context)
+                pinState = PinManager.state(context)
                 showSetPin = false
             },
         )
     }
     if (showClearPin) {
         ClearPinDialog(
-            onDismiss = { showClearPin = false },
+            onDismiss = { showClearPin = false; pinState = PinManager.state(context) },
             onDone = {
-                pinSet = false
+                pinState = PinState.NOT_SET
                 showClearPin = false
             },
         )
@@ -542,6 +549,7 @@ private fun SetPinDialog(onDismiss: () -> Unit, onDone: () -> Unit) {
     var pin by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
     val mismatch = pin.isNotEmpty() && confirm.isNotEmpty() && pin != confirm
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
@@ -573,6 +581,7 @@ private fun SetPinDialog(onDismiss: () -> Unit, onDone: () -> Unit) {
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 if (mismatch) {
                     Text(
                         "两次输入不一致",
@@ -594,9 +603,16 @@ private fun SetPinDialog(onDismiss: () -> Unit, onDone: () -> Unit) {
                     busy = true
                     val v = pin
                     scope.launch {
-                        withContext(Dispatchers.IO) { PinManager.setPin(context, v) }
-                        busy = false
-                        onDone()
+                        try {
+                            withContext(Dispatchers.IO) { PinManager.setPin(context, v) }
+                            onDone()
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            error = context.getString(R.string.pin_storage_error)
+                        } finally {
+                            busy = false
+                        }
                     }
                 },
             ) { Text("确定") }
@@ -660,13 +676,17 @@ private fun ClearPinDialog(onDismiss: () -> Unit, onDone: () -> Unit) {
                     error = null
                     val v = pin
                     scope.launch {
-                        val ok = withContext(Dispatchers.IO) { PinManager.verifyPin(context, v) }
-                        busy = false
-                        if (ok) {
-                            PinManager.clearPin(context)
-                            onDone()
-                        } else {
-                            error = "PIN 错误"
+                        try {
+                            val ok = withContext(Dispatchers.IO) {
+                                PinManager.verifyPin(context, v).also { if (it) PinManager.clearPin(context) }
+                            }
+                            if (ok) onDone() else error = "PIN 错误"
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            error = context.getString(R.string.pin_storage_error)
+                        } finally {
+                            busy = false
                         }
                     }
                 },

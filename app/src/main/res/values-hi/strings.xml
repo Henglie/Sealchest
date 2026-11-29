@@ -353,4 +353,9 @@
     <string name="container_switch_title">दूसरा कंटेनर खोलें?</string>
     <string name="container_switch_message">मौजूदा कंटेनर लॉक होगा। प्राप्त फ़ाइल चुनकर उसका पासवर्ड दर्ज करना जारी रखें?</string>
     <string name="container_checking">फ़ाइल पहुँच जाँची जा रही है…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">कीफ़ाइल %1$d खाली है या पढ़ी नहीं जा सकती। कार्य रोक दिया गया; सभी आवश्यक कीफ़ाइल फिर चुनें।</string>
+    <string name="pin_storage_unavailable">PIN सुरक्षा उपलब्ध नहीं है</string>
+    <string name="pin_storage_error">PIN डेटा पढ़ा या सहेजा नहीं जा सका। कार्य की पुष्टि नहीं हुई। फिर प्रयास करें या ऐप पुनः शुरू करें। PIN अपने आप रीसेट नहीं होगा।</string>
+    <string name="pin_retry">फिर प्रयास करें</string>
 </resources>

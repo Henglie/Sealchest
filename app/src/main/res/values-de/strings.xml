@@ -353,4 +353,9 @@
     <string name="container_switch_title">Anderen Container öffnen?</string>
     <string name="container_switch_message">Der aktuelle Container wird gesperrt. Mit der empfangenen Datei fortfahren und deren Passwort eingeben?</string>
     <string name="container_checking">Dateizugriff wird geprüft…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">Schlüsseldatei %1$d ist leer oder nicht lesbar. Der Vorgang wurde gestoppt; wählen Sie alle erforderlichen Schlüsseldateien erneut.</string>
+    <string name="pin_storage_unavailable">PIN-Schutz nicht verfügbar</string>
+    <string name="pin_storage_error">PIN-Daten konnten nicht gelesen oder gespeichert werden. Der Vorgang wurde nicht bestätigt. Versuchen Sie es erneut oder starten Sie die App neu. Die PIN wird nicht automatisch zurückgesetzt.</string>
+    <string name="pin_retry">Erneut versuchen</string>
 </resources>

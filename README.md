@@ -51,7 +51,7 @@ Use disposable container copies to test write compatibility. Historical device r
 
 ## Development update
 
-Unreleased: external open/share and alternative file-picker entries, correct temporary write-permission handling, plus the engineering and SAF fixes. See [CHANGELOG](CHANGELOG.md) for the complete record.
+Unreleased: external open/share and alternative file pickers; corrected temporary write access, strict keyfile reads, and a PIN gate that stays closed on storage errors. See [CHANGELOG](CHANGELOG.md) for the complete record.
 
 [Contributing](CONTRIBUTING.md) · [Development SOP](docs/development.md) · [Release manifest](docs/release.md)
 

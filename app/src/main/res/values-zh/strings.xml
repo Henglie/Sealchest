@@ -350,4 +350,9 @@
     <string name="container_switch_title">打开另一个容器？</string>
     <string name="container_switch_message">当前容器将上锁。是否继续选择收到的文件并输入它的密码？</string>
     <string name="container_checking">正在检查文件访问权限…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">第 %1$d 个 keyfile 为空或无法读取，操作已停止。请重新选择全部所需的 keyfile。</string>
+    <string name="pin_storage_unavailable">PIN 保护暂不可用</string>
+    <string name="pin_storage_error">无法读取或保存 PIN 数据，操作未确认成功。请重试，或重启应用后再试；不会自动清除 PIN。</string>
+    <string name="pin_retry">重试</string>
 </resources>

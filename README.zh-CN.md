@@ -51,7 +51,7 @@ NTFS 支持受已实现的磁盘结构约束，不能据此承诺压缩/加密�
 
 ## 开发更新
 
-未发布：增加外部打开、单文件分享和其他文件管理器入口，修复临时写授权误判；同步工程恢复与 SAF 修复。完整记录见 [CHANGELOG](CHANGELOG.md)。
+未发布：增加外部打开、分享和其他文件管理器入口；修复临时写授权误判、keyfile读取失败被忽略和PIN存储异常放行。完整记录见 [CHANGELOG](CHANGELOG.md)。
 
 [参与开发](CONTRIBUTING.md) · [开发 SOP](docs/development.md) · [发布清单](docs/release.md)
 

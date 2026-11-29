@@ -29,6 +29,8 @@ $env:ANDROID_SERIAL = '<专用模拟器序列号>'
 
 测试提供者与发送 Activity 只存在于 androidTest APK，不进入用户 APK。其读写授权模拟文件管理器，不模拟物理 OTG 或鸿蒙文件桥接。
 
+凭据专项：KeyfileBuffersTest覆盖1MiB读取上限、空文件、失效来源、部分读取/关闭失败、全部缓冲清理；KeyfileAccessTest用实际未授权URI验证操作不继续及取消传播。PinStorageTest模拟Keystore打开失败、损坏字段和commit失败；ContainerEntryTest向实际加密PIN偏好注入坏盐，验证外部打开仍被拦截、修复后重试回到PIN门禁。故障注入只使用专用模拟器，原凭据字段在finally恢复。
+
 | 场景 | 操作与通过判据 |
 |---|---|
 | 安装 / 更新 | 核 API 23 和较新 Android；debug 与正式包可并存，无 authority 冲突；更新签名符合原安装 |

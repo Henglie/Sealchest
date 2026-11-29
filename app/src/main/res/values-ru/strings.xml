@@ -357,4 +357,9 @@
     <string name="container_switch_title">Открыть другой контейнер?</string>
     <string name="container_switch_message">Текущий контейнер будет заблокирован. Продолжить с полученным файлом и ввести его пароль?</string>
     <string name="container_checking">Проверка доступа…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">Файл ключа %1$d пуст или недоступен для чтения. Операция остановлена; заново выберите все нужные файлы ключей.</string>
+    <string name="pin_storage_unavailable">Защита PIN недоступна</string>
+    <string name="pin_storage_error">Не удалось прочитать или сохранить данные PIN. Операция не подтверждена. Повторите попытку или перезапустите приложение. PIN не будет сброшен автоматически.</string>
+    <string name="pin_retry">Повторить</string>
 </resources>

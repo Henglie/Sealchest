@@ -353,4 +353,9 @@
     <string name="container_switch_title">فتح حاوية أخرى؟</string>
     <string name="container_switch_message">ستُقفل الحاوية الحالية. هل تريد متابعة الملف المستلم وإدخال كلمة مروره؟</string>
     <string name="container_checking">جارٍ التحقق من الوصول…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">ملف المفتاح %1$d فارغ أو غير قابل للقراءة. توقفت العملية؛ أعد اختيار جميع ملفات المفاتيح المطلوبة.</string>
+    <string name="pin_storage_unavailable">حماية PIN غير متاحة</string>
+    <string name="pin_storage_error">تعذرت قراءة بيانات PIN أو حفظها. لم يتم تأكيد العملية. أعد المحاولة أو أعد تشغيل التطبيق. لن تتم إعادة تعيين PIN تلقائيًا.</string>
+    <string name="pin_retry">إعادة المحاولة</string>
 </resources>

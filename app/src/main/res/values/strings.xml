@@ -352,4 +352,9 @@
     <string name="container_switch_title">Open another container?</string>
     <string name="container_switch_message">The current container will be locked. Continue to select the received file and enter its password?</string>
     <string name="container_checking">Checking file access…</string>
+    <!-- Credential failure handling -->
+    <string name="keyfile_read_failed">Keyfile %1$d is empty or unreadable. The operation was stopped; reselect all required keyfiles.</string>
+    <string name="pin_storage_unavailable">PIN protection unavailable</string>
+    <string name="pin_storage_error">PIN data could not be read or saved. The operation was not confirmed. Retry, or restart the app. The PIN will not be reset automatically.</string>
+    <string name="pin_retry">Retry</string>
 </resources>

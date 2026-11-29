@@ -344,4 +344,17 @@
 <string name="settings_theme_mode">Chế độ giao diện</string>
     <string name="theme_mode_light">Sáng</string>
     <string name="theme_mode_dark">Tối</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">Trình quản lý tệp khác</string>
+    <string name="container_storage_help_title">Không thấy ổ đĩa ngoài?</string>
+    <string name="container_storage_help">Chọn vùng chứa trong trình quản lý thấy được ổ đĩa, rồi chọn Mở bằng hoặc Chia sẻ → Sealchest. Nếu HarmonyOS không chuyển tệp, hãy thử trình quản lý trong 卓易通. Cách này không giúp Android truy cập ổ đĩa mà môi trường đó không thấy.</string>
+    <string name="container_no_picker">Không có bộ chọn tệp. Dùng Mở bằng hoặc Chia sẻ → Sealchest từ trình quản lý tệp.</string>
+    <string name="container_invalid_source">Chọn một tệp vùng chứa có quyền đọc.</string>
+    <string name="container_open_failed">Không truy cập được. Kết nối lại ổ đĩa hoặc mở/chia sẻ lại tệp.</string>
+    <string name="container_stream_only">Nguồn này chỉ cung cấp luồng dữ liệu. Sao chép vùng chứa đã mã hóa vào bộ nhớ cục bộ có thể truy cập rồi mở bản sao; bản gốc không bị sửa.</string>
+    <string name="container_temporary_access">Quyền truy cập tạm thời. Nếu mục đã lưu không hoạt động, hãy chọn hoặc chia sẻ lại tệp.</string>
+    <string name="container_pending_open">Có vùng chứa đang chờ. Hoàn tất thao tác rồi trở về màn hình chính.</string>
+    <string name="container_switch_title">Mở vùng chứa khác?</string>
+    <string name="container_switch_message">Vùng chứa hiện tại sẽ bị khóa. Tiếp tục với tệp nhận được và nhập mật khẩu của tệp đó?</string>
+    <string name="container_checking">Đang kiểm tra quyền truy cập…</string>
 </resources>

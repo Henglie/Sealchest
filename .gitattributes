@@ -1,0 +1,7 @@
+*.md text eol=lf
+*.py text eol=lf
+*.json text eol=lf
+gradlew text eol=lf
+*.bat text eol=crlf
+# License locks refer to original bytes; do not rewrite them at checkout.
+app/src/main/assets/licenses/*.txt -text -whitespace

@@ -1,94 +1,62 @@
-<p align="center">
-  <img src="assets/logo.svg" width="120" height="120" alt="Sealchest logo" />
-</p>
+<p align="center"><img src="assets/logo.svg" width="120" height="120" alt="Sealchest logo" /></p>
 
-<h1 align="center">Sealchest · 匿匣</h1>
+# Sealchest · 匿匣
 
-<p align="center">
-  An Android tool to open VeraCrypt / TrueCrypt encrypted containers <b>without root</b>. Pure user space, nothing ever hits the disk in plaintext.<br/>
-  <b>匿匣</b> — 安卓上无 root 打开加密容器的工具
-</p>
+Open and manage VeraCrypt file containers on Android without root.
 
-<p align="center">
-  <a href="https://github.com/Henglie/Sealchest/stargazers"><img src="https://img.shields.io/github/stars/Henglie/Sealchest?style=flat-square" alt="GitHub stars" /></a>
-  <a href="https://github.com/Henglie/Sealchest/network/members"><img src="https://img.shields.io/github/forks/Henglie/Sealchest?style=flat-square" alt="GitHub forks" /></a>
-  <a href="https://github.com/Henglie/Sealchest/releases"><img src="https://img.shields.io/github/v/release/Henglie/Sealchest?style=flat-square" alt="GitHub release" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Henglie/Sealchest?style=flat-square" alt="License" /></a>
-</p>
+[中文说明](README.zh-CN.md) · [Downloads](https://github.com/Henglie/Sealchest/releases) · [Report an issue](https://github.com/Henglie/Sealchest/issues)
 
-<p align="center">
-  <a href="https://github.com/Henglie/Sealchest/issues"><img src="https://img.shields.io/github/issues/Henglie/Sealchest?style=flat-square" alt="GitHub issues" /></a>
-  <a href="https://github.com/Henglie/Sealchest/pulls"><img src="https://img.shields.io/github/issues-pr/Henglie/Sealchest?style=flat-square" alt="GitHub pull requests" /></a>
-  <img src="https://img.shields.io/badge/Android-6.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 6.0+" />
-</p>
+Android 6.0+ (API 23). Architectures: arm64-v8a, armeabi-v7a and x86_64. Use an APK from the project's release page, or [build a debug APK](CONTRIBUTING.md). Check the release entry for its own version and validation details; development changes below are not a new published release.
+
+## Get started
+
+1. Back up the container and keep a desktop VeraCrypt installation available for interoperability checks.
+2. Install the APK, choose the container through Android's file picker, then enter its password and any PIM, PRF or keyfiles.
+3. Browse files in the built-in browser. Enable writable access only when the source grants write permission.
+4. Lock the container when finished. Verify important changes in desktop VeraCrypt before relying on them.
+
+If an external drive is missing from the picker, try “Other file manager” or select “Open with / Share → Sealchest” in a manager that can access it. Temporary access and read-only sources are handled separately. MatePad Air 2025 with HarmonyOS 6.0/7.0 through 卓易通 remains a device-validation target; see the [storage access guide](docs/storage-access.md).
 
 <p align="center">
-  <a href="README.zh-CN.md">中文版 README</a>
+<img src="演示图片/主界面.jpg" width="24%" alt="Container selection screen" />
+<img src="演示图片/解锁.jpg" width="24%" alt="Password and container unlock screen" />
+<img src="演示图片/容器内.jpg" width="24%" alt="Built-in file browser" />
 </p>
 
-> [!WARNING]
-> Trust in an encryption tool rests on interoperability — always verify Sealchest-written containers in **desktop VeraCrypt**, and back up important data first. If you hit a bug, compatibility issue, or unexpected behavior, please report it promptly — open an Issue with reproduction steps, logs, screenshots, and your system version.
+## Capabilities and limits
 
-Sealchest (Chinese name **匿匣**) is an Android app that lets you open VeraCrypt / TrueCrypt encrypted containers on a phone **without root**, and browse the files inside.
+| Area | Current implementation |
+|---|---|
+| File systems | FAT12/16/32, exFAT and NTFS, with browsing and file operations in the built-in browser |
+| Container management | Creation, password/PIM/PRF/keyfile changes, header backup/recovery and expansion; hidden-volume creation requires a FAT outer volume |
+| Cryptography | Upstream VeraCrypt core; creation UI exposes AES, Serpent, Twofish, Camellia and Kuznyechik, with five PRF choices |
+| System file picker | Read-only SAF DocumentsProvider; writes use the built-in browser |
+| App access | PIN gate with Argon2id, panic action, biometric gate and automatic locking; these do not replace the container password |
+| Interface | Compose Material 3, dynamic colors, light/dark/system modes; 16 existing language resources, English fallback and Arabic RTL |
+| Optional root features | Experimental block-device access and plaintext file exposure; normal file-container use requires no root |
 
-<p align="center">
-  <img src="%E6%BC%94%E7%A4%BA%E5%9B%BE%E7%89%87/%E4%B8%BB%E7%95%8C%E9%9D%A2.jpg" alt="Home" width="24%" />
-  <img src="%E6%BC%94%E7%A4%BA%E5%9B%BE%E7%89%87/%E8%A7%A3%E9%94%81.jpg" alt="Unlock" width="24%" />
-  <img src="%E6%BC%94%E7%A4%BA%E5%9B%BE%E7%89%87/%E5%AE%B9%E5%99%A8%E5%86%85.jpg" alt="Browse" width="24%" />
-</p>
+The native core also includes cascades and Argon2id container derivation code. Inclusion does not prove every combination works through the UI; PIN Argon2id is a separate feature. See [upstream scope](docs/upstream.md) and the [validation matrix](docs/testing.md).
 
-## How it works without root
+NTFS support is bounded by the implemented on-disk features; compressed/encrypted files, deeper indexes and other unsupported structures must not be treated as general Windows NTFS compatibility. The current implementation starts with 256 MFT records and has limits on index depth.
 
-Desktop VeraCrypt relies on a kernel driver to mount the container as a virtual disk. That is impossible on a non-rooted Android device. Sealchest takes a pure user-space path instead:
+Direct TrueCrypt-format compatibility is not established by the current volume-header path. Convert and verify such containers with desktop tooling before use. System encryption, hidden operating systems and non-root kernel mounts are outside the app's scope.
 
-1. Parse the volume header inside the app — read the salt, derive the header key with PBKDF2, decrypt the header, extract the master key, and build the XTS decryption context;
-2. The container holds an ordinary file system; Sealchest reads that file system itself, in user space;
-3. Expose the decrypted file system through Android's **SAF (Storage Access Framework) DocumentsProvider** and a built-in browser, so the system file picker and other apps can read it like a normal folder.
+## Plaintext and privacy
 
-Sectors are decrypted on demand — only the sector being read is decrypted. The whole container is never written out or unpacked to disk. That is the core of the no-root approach.
+Normal browsing and SAF reads decrypt sectors on demand; Sealchest does not unpack the entire container for those paths. Media playback and “open with another app” create temporary plaintext in the app cache. Closing views or locking attempts to remove that cache, but deletion is not a secure-erasure guarantee.
 
-## Guiding principle
+Explicit exports and root file exposure create plaintext at the selected destination. A receiving app can retain its own copy. The Android manifest requests no Internet permission; a document provider selected by the user may itself access remote storage.
 
-Sealchest is a strict Android parser for VeraCrypt containers. Its crypto and volume-format behavior must be **byte-for-byte identical** to desktop VeraCrypt, and the only criterion is **interoperability**: containers written by Sealchest open in desktop VeraCrypt, and containers written by desktop VeraCrypt read in Sealchest. The cryptographic implementation uses only upstream VeraCrypt C sources — never self-written, never modified. Only the volume-format spec (keyfile mixing, header layout, file-system structures) is reimplemented in Kotlin, with the upstream source noted in comments.
+Use disposable container copies to test write compatibility. Historical device results do not establish compatibility on every Android version, device or container layout.
 
-## Current capabilities
+## Development update
 
-- **Open containers** — read + write (create / overwrite / delete files, changes are encrypted back into the container and open cleanly in desktop VeraCrypt)
-- **Inner file systems** — FAT12 / FAT16 / FAT32 · exFAT · NTFS (all self-implemented read/write, no third-party FS library)
-- **Ciphers** — AES, Serpent, Twofish, Camellia, Kuznyechik and their cascades (all compiled in)
-- **Hash / KDF** — SHA-256, SHA-512, Whirlpool, Streebog, BLAKE2s, Argon2id
-- **Volume operations** — create new containers (entropy collection + finger painting + random-pool visualization), change password / PIM / PRF / keyfiles, hidden-volume unlock and creation, header backup & restore (rescue), volume expansion
-- **Keyfile unlock** — byte-for-byte reimplementation of VeraCrypt KeyFilesApply
-- **Built-in file browser** — directory navigation, image / text preview, encrypted gallery and media playback, export to phone, open-with
-- **SAF exposure** — any SAF-aware app can read files inside the container
-- **Security hardening** — Argon2id PIN gate, Panic PIN instant wipe, biometric unlock, auto-lock (timeout / screen-off / background), foreground service to stay alive while mounted
-- **UI** — Material You dynamic color + optional accent color + dark mode; **16 languages** (Chinese, English, French, German, Spanish, Japanese, Korean, Russian, Italian, Portuguese, Dutch, Arabic, Hindi, Turkish, Polish, Vietnamese — including Arabic RTL)
+Unreleased: external open/share and alternative file-picker entries, correct temporary write-permission handling, plus the engineering and SAF fixes. See [CHANGELOG](CHANGELOG.md) for the complete record.
 
-## Compatibility
+[Contributing](CONTRIBUTING.md) · [Development SOP](docs/development.md) · [Release manifest](docs/release.md)
 
-- Minimum Android 6.0 (API 23), covering devices from 2015 onward
-- ABIs: arm64-v8a, armeabi-v7a, x86_64 (emulator)
+## License
 
-## Out of scope (Android form-factor boundary)
+Sealchest's own code uses [Apache License 2.0](LICENSE). Bundled components retain their own licenses; see [NOTICE](NOTICE) and the [VeraCrypt license text](app/src/main/assets/licenses/veracrypt-LICENSE.txt). Sealchest is an independent project, not an official VeraCrypt or TrueCrypt product.
 
-- Hidden operating system / pre-boot authentication of the system disk: the Android boot chain is fundamentally different from desktop, so this is excluded.
-- Kernel-level mounting (dm-crypt / FUSE kernel module): impossible from a pure app layer.
-
-## Crypto core and license
-
-Sealchest's own code is licensed under **Apache License 2.0** — full text in [`LICENSE`](LICENSE) at the repo root.
-
-The crypto core is ported from the open-source [VeraCrypt](https://www.veracrypt.fr/) (the pure-C implementation under `src/Crypto`, `src/Volume`, `src/Common`), under its original dual license:
-
-- **Apache License 2.0** (AM Crypto modifications)
-- **TrueCrypt License 3.0** (inherited from TrueCrypt 7.1a)
-
-Sealchest is an independent product. It is not affiliated with, and does not impersonate, the VeraCrypt or TrueCrypt projects. All original copyright notices are kept under `third_party/VeraCrypt`.
-
-## Author
-
-Henglie / EternalBlaze — <https://github.com/Henglie/Sealchest>
-
-## Keywords
-
-<sub>VeraCrypt Android · TrueCrypt Android · open VeraCrypt on Android · no-root mount · encrypted container · encrypted volume · on-the-fly decryption · userspace filesystem · XTS · PBKDF2 · Argon2id · AES Serpent Twofish Camellia Kuznyechik · SHA-512 Whirlpool Streebog BLAKE2s · FAT exFAT NTFS · hidden volume · plausible deniability · keyfile · SAF DocumentsProvider · no plaintext on disk · Android encryption app · veracrypt mobile · encrypted file manager · privacy</sub>
+Author: 恒烈 / Henglie / EternalBlaze.

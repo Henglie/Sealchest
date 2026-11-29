@@ -340,4 +340,17 @@
 <string name="settings_theme_mode">Mode du thème</string>
     <string name="theme_mode_light">Clair</string>
     <string name="theme_mode_dark">Sombre</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">Autre gestionnaire de fichiers</string>
+    <string name="container_storage_help_title">Disque externe introuvable ?</string>
+    <string name="container_storage_help">Dans un gestionnaire qui voit le disque, sélectionnez le conteneur puis Ouvrir avec ou Partager → Sealchest. Sous HarmonyOS, si le transfert échoue, essayez un gestionnaire dans 卓易通. Cela ne rend pas un disque invisible accessible à Android.</string>
+    <string name="container_no_picker">Aucun sélecteur disponible. Utilisez Ouvrir avec ou Partager → Sealchest depuis un gestionnaire de fichiers.</string>
+    <string name="container_invalid_source">Sélectionnez un seul conteneur avec un accès en lecture.</string>
+    <string name="container_open_failed">Fichier inaccessible. Reconnectez le disque ou ouvrez/partagez à nouveau le fichier.</string>
+    <string name="container_stream_only">Cette source fournit seulement un flux. Copiez le conteneur chiffré vers un stockage local accessible et ouvrez la copie ; l’original ne sera pas modifié.</string>
+    <string name="container_temporary_access">Accès temporaire. Si le favori ne fonctionne plus, sélectionnez ou partagez à nouveau le fichier.</string>
+    <string name="container_pending_open">Un conteneur est en attente. Terminez l’opération puis revenez à l’accueil.</string>
+    <string name="container_switch_title">Ouvrir un autre conteneur ?</string>
+    <string name="container_switch_message">Le conteneur actuel sera verrouillé. Continuer avec le fichier reçu et saisir son mot de passe ?</string>
+    <string name="container_checking">Vérification de l’accès…</string>
 </resources>

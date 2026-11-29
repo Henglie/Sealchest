@@ -344,4 +344,17 @@
 <string name="settings_theme_mode">テーマモード</string>
     <string name="theme_mode_light">ライト</string>
     <string name="theme_mode_dark">ダーク</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">別のファイル管理アプリ</string>
+    <string name="container_storage_help_title">外付けドライブが見つからない場合</string>
+    <string name="container_storage_help">ドライブが表示されるファイル管理アプリでコンテナを選び、「アプリで開く」または「共有」→ Sealchest を選択します。HarmonyOS からファイルを渡せない場合は、卓易通内のファイル管理アプリを試してください。Android 環境から見えないドライブに直接アクセスできる機能ではありません。</string>
+    <string name="container_no_picker">ファイル選択アプリがありません。ファイル管理アプリから「アプリで開く」または「共有」→ Sealchest を選んでください。</string>
+    <string name="container_invalid_source">読み取り権限のあるコンテナファイルを1つ選んでください。</string>
+    <string name="container_open_failed">アクセスできません。ドライブを接続し直すか、ファイル管理アプリから再度開く／共有してください。</string>
+    <string name="container_stream_only">この提供元はストリームのみ対応しています。暗号化コンテナをアクセス可能なローカル領域にコピーし、そのコピーを開いてください。元ファイルは変更されません。</string>
+    <string name="container_temporary_access">一時的なアクセス権です。保存した項目が開けなくなったら、再度選択または共有してください。</string>
+    <string name="container_pending_open">コンテナを受信しました。現在の操作を終えてホーム画面に戻ってください。</string>
+    <string name="container_switch_title">別のコンテナを開きますか？</string>
+    <string name="container_switch_message">現在のコンテナをロックします。受信したファイルを選び、パスワード入力に進みますか？</string>
+    <string name="container_checking">ファイルへのアクセスを確認中…</string>
 </resources>

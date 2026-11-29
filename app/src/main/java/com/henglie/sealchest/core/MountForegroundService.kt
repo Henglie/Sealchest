@@ -66,10 +66,19 @@ class MountForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // START_STICKY：系统在内存紧回收后尽量重建服务，但不重投递 intent。
-        // 重建后 intent 为 null，仍走此处重新 startForeground 保住常驻通知。
+        // 密钥只在进程内；进程重建后不能以常驻通知伪装成容器仍然挂载。
+        if (!MountManager.isMounted) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         startForeground(NOTIF_ID, buildNotification())
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    /** Android 15+ 对 dataSync 前台服务限时；超时必须及时停止。 */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
+        runCatching { MountManager.lock(applicationContext) }
     }
 
     /**

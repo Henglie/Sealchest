@@ -45,8 +45,6 @@ class SealchestDocumentsProvider : DocumentsProvider() {
             Document.COLUMN_FLAGS,
         )
 
-        /** 大文件流式管道阈值：超过直接开线程写，小文件同步写完即可。 */
-        const val PIPE_CHUNK = 64 * 1024
     }
 
     override fun onCreate(): Boolean = true
@@ -138,6 +136,7 @@ class SealchestDocumentsProvider : DocumentsProvider() {
         mode: String,
         signal: CancellationSignal?,
     ): ParcelFileDescriptor {
+        signal?.throwIfCanceled()
         if (mode != "r") throw UnsupportedOperationException("只读，不支持写入模式: $mode")
         val ref = decode(documentId)
         if (ref.isDir) throw java.io.FileNotFoundException("目录不能作为文件打开")
@@ -155,26 +154,25 @@ class SealchestDocumentsProvider : DocumentsProvider() {
         // 每块读取经 MountManager.withMount 进锁 + 校验挂载 id：用户中途上锁 /
         // 换卷时，withMount 返回 null，循环安全中止（不会 use-after-free，也不会
         // 把新卷内容混进旧文件流）。
+        signal?.setOnCancelListener {
+            runCatching { writeSide.closeWithError("Document read cancelled") }
+        }
         Thread({
-            ParcelFileDescriptor.AutoCloseOutputStream(writeSide).use { os ->
-                try {
-                    var pos = 0L
-                    while (pos < ref.size) {
-                        if (signal?.isCanceled == true) break
-                        val want = minOf(PIPE_CHUNK.toLong(), ref.size - pos).toInt()
-                        val chunk = MountManager.withMount(mountId) { fs ->
-                            fs.readFile(ref.firstCluster, ref.size, pos, want)
-                        } ?: break   // 挂载已变 / 上锁：安全中止流
-                        if (chunk.isEmpty()) break
-                        os.write(chunk)
-                        pos += chunk.size
-                    }
-                    os.flush()
-                } catch (_: Throwable) {
-                    // 读取端会因管道提前关闭收到 IOException，交由其处理。
+            val os = ParcelFileDescriptor.AutoCloseOutputStream(writeSide)
+            try {
+                copyDocumentContent(ref.size, os, { signal?.throwIfCanceled() }) { pos, want ->
+                    MountManager.withMount(mountId) { fs ->
+                        fs.readFile(ref.firstCluster, ref.size, pos, want)
+                    } ?: throw java.io.IOException("Container locked or replaced")
                 }
+            } catch (_: Exception) {
+                // 正常 close 只产生 EOF，接收方可能把短文件当成功。先发可靠管道错误。
+                runCatching { writeSide.closeWithError("Document read failed") }
+            } finally {
+                signal?.setOnCancelListener(null)
+                runCatching { os.close() }
             }
-        }, "sc-open-$documentId").start()
+        }, "sc-document-read").start()
 
         return readSide
     }

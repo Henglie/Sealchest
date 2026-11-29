@@ -340,4 +340,17 @@
 <string name="settings_theme_mode">Tema modu</string>
     <string name="theme_mode_light">Açık</string>
     <string name="theme_mode_dark">Koyu</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">Başka dosya yöneticisi</string>
+    <string name="container_storage_help_title">Harici disk görünmüyor mu?</string>
+    <string name="container_storage_help">Diski gören bir dosya yöneticisinde kapsayıcıyı seçip Birlikte aç veya Paylaş → Sealchest yolunu kullanın. HarmonyOS dosyayı aktaramıyorsa 卓易通 içindeki bir yöneticiyi deneyin. Bu, Android ortamının göremediği diske erişim sağlamaz.</string>
+    <string name="container_no_picker">Dosya seçici yok. Bir dosya yöneticisinde Birlikte aç veya Paylaş → Sealchest yolunu kullanın.</string>
+    <string name="container_invalid_source">Okuma izni verilmiş tek bir kapsayıcı dosyası seçin.</string>
+    <string name="container_open_failed">Dosyaya erişilemiyor. Diski yeniden bağlayın veya dosyayı tekrar açın/paylaşın.</string>
+    <string name="container_stream_only">Bu kaynak yalnızca veri akışı sağlıyor. Şifreli kapsayıcıyı erişilebilir yerel depolamaya kopyalayıp kopyayı açın; asıl dosya değişmez.</string>
+    <string name="container_temporary_access">Geçici erişim. Kaydedilen giriş çalışmazsa dosyayı yeniden seçin veya paylaşın.</string>
+    <string name="container_pending_open">Bir kapsayıcı bekliyor. Geçerli işlemi bitirip ana ekrana dönün.</string>
+    <string name="container_switch_title">Başka kapsayıcı açılsın mı?</string>
+    <string name="container_switch_message">Geçerli kapsayıcı kilitlenecek. Gelen dosyayla devam edip parolasını girmek istiyor musunuz?</string>
+    <string name="container_checking">Dosya erişimi kontrol ediliyor…</string>
 </resources>

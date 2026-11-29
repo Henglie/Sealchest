@@ -337,4 +337,17 @@
     <string name="benchmark_running">正在测试 %1$s…</string>
     <string name="benchmark_entry">基准测试</string>
     <string name="benchmark_unit">MB/s</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">其他文件管理器</string>
+    <string name="container_storage_help_title">找不到外置硬盘？</string>
+    <string name="container_storage_help">在能看到硬盘的文件管理器中选中容器，选择“打开方式”或“分享”→ 匿匣。鸿蒙系统无法转交文件时，可尝试在卓易通内的文件管理器打开。此入口不会让安卓环境直接识别原本不可见的硬盘。</string>
+    <string name="container_no_picker">没有可用的文件选择器。请从文件管理器使用“打开方式”或“分享”→ 匿匣。</string>
+    <string name="container_invalid_source">请选择一个已授予读取权限的容器文件。</string>
+    <string name="container_open_failed">无法访问此文件。请重新连接硬盘，或从文件管理器重新打开／分享该文件。</string>
+    <string name="container_stream_only">此来源只提供顺序数据流。请将加密容器复制到可访问的本地存储后打开副本；修改不会写回原文件。</string>
+    <string name="container_temporary_access">当前为临时授权。收藏失效时，请重新选择或分享该文件。</string>
+    <string name="container_pending_open">已收到容器。请完成当前操作后返回主界面。</string>
+    <string name="container_switch_title">打开另一个容器？</string>
+    <string name="container_switch_message">当前容器将上锁。是否继续选择收到的文件并输入它的密码？</string>
+    <string name="container_checking">正在检查文件访问权限…</string>
 </resources>

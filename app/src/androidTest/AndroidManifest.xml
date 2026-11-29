@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Test APK only: a separate UID must explicitly grant access to these fixtures. -->
+        <provider
+            android:name="com.henglie.sealchest.entry.EntryFixtureProvider"
+            android:authorities="com.henglie.sealchest.debug.test.entry"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <activity android:name="com.henglie.sealchest.entry.EntrySenderActivity" android:exported="true" />
+    </application>
+</manifest>

@@ -340,4 +340,17 @@
 <string name="settings_theme_mode">थीम मोड</string>
     <string name="theme_mode_light">हल्का</string>
     <string name="theme_mode_dark">गहरा</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">दूसरा फ़ाइल प्रबंधक</string>
+    <string name="container_storage_help_title">बाहरी ड्राइव नहीं दिख रही?</string>
+    <string name="container_storage_help">ड्राइव दिखाने वाले फ़ाइल प्रबंधक में कंटेनर चुनें, फिर इसके साथ खोलें या साझा करें → Sealchest चुनें। यदि HarmonyOS फ़ाइल नहीं भेजता, तो 卓易通 के भीतर फ़ाइल प्रबंधक आज़माएँ। इससे Android को अदृश्य ड्राइव की पहुँच नहीं मिलती।</string>
+    <string name="container_no_picker">कोई फ़ाइल चयनकर्ता उपलब्ध नहीं है। फ़ाइल प्रबंधक से इसके साथ खोलें या साझा करें → Sealchest चुनें।</string>
+    <string name="container_invalid_source">पढ़ने की अनुमति वाला एक कंटेनर फ़ाइल चुनें।</string>
+    <string name="container_open_failed">फ़ाइल उपलब्ध नहीं है। ड्राइव दोबारा जोड़ें या फ़ाइल प्रबंधक से फ़ाइल फिर खोलें/साझा करें।</string>
+    <string name="container_stream_only">यह स्रोत केवल स्ट्रीम देता है। एन्क्रिप्टेड कंटेनर को सुलभ स्थानीय संग्रहण में कॉपी करके उसकी प्रति खोलें; मूल फ़ाइल नहीं बदलेगी।</string>
+    <string name="container_temporary_access">पहुँच अस्थायी है। सहेजी प्रविष्टि काम न करे तो फ़ाइल दोबारा चुनें या साझा करें।</string>
+    <string name="container_pending_open">एक कंटेनर प्रतीक्षा में है। मौजूदा कार्य पूरा करके मुख्य स्क्रीन पर लौटें।</string>
+    <string name="container_switch_title">दूसरा कंटेनर खोलें?</string>
+    <string name="container_switch_message">मौजूदा कंटेनर लॉक होगा। प्राप्त फ़ाइल चुनकर उसका पासवर्ड दर्ज करना जारी रखें?</string>
+    <string name="container_checking">फ़ाइल पहुँच जाँची जा रही है…</string>
 </resources>

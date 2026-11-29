@@ -1,164 +1,62 @@
-<p align="center">
-  <img src="assets/logo.svg" width="120" height="120" alt="匿匣 Sealchest logo" />
-</p>
+<p align="center"><img src="assets/logo.svg" width="120" height="120" alt="匿匣 Sealchest 标志" /></p>
 
-<h1 align="center">匿匣 Sealchest</h1>
+# 匿匣 Sealchest
 
-<p align="center">
-  安卓上<b>无 root</b> 加载 VeraCrypt / TrueCrypt 加密容器的工具。证据级隐私，纯用户态，明文不落盘。
-</p>
+在 Android 手机上无 root 打开和管理 VeraCrypt 文件容器。
 
-<p align="center">
-  <a href="https://github.com/Henglie/Sealchest/stargazers"><img src="https://img.shields.io/github/stars/Henglie/Sealchest?style=flat-square" alt="GitHub stars" /></a>
-  <a href="https://github.com/Henglie/Sealchest/network/members"><img src="https://img.shields.io/github/forks/Henglie/Sealchest?style=flat-square" alt="GitHub forks" /></a>
-  <a href="https://github.com/Henglie/Sealchest/releases"><img src="https://img.shields.io/github/v/release/Henglie/Sealchest?style=flat-square" alt="GitHub release" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Henglie/Sealchest?style=flat-square" alt="License" /></a>
-</p>
+[English](README.md) · [下载安装包](https://github.com/Henglie/Sealchest/releases) · [反馈问题](https://github.com/Henglie/Sealchest/issues)
 
-<p align="center">
-  <a href="https://github.com/Henglie/Sealchest/issues"><img src="https://img.shields.io/github/issues/Henglie/Sealchest?style=flat-square" alt="GitHub issues" /></a>
-  <a href="https://github.com/Henglie/Sealchest/pulls"><img src="https://img.shields.io/github/issues-pr/Henglie/Sealchest?style=flat-square" alt="GitHub pull requests" /></a>
-  <img src="https://img.shields.io/badge/Android-6.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 6.0+" />
-</p>
+支持 Android 6.0+（API 23），架构为 arm64-v8a、armeabi-v7a、x86_64。从项目发行页获取 APK，或按 [开发说明](CONTRIBUTING.md) 构建 debug 包。安装前查看对应发行条目的版本和验证范围；下方开发更新不代表已发布新版本。
+
+## 第一次使用
+
+1. 备份容器，准备桌面 VeraCrypt，用于检查手机写入后的互通结果。
+2. 安装 APK，通过系统文件选择器选择容器，输入密码及实际使用的 PIM、PRF、keyfile。
+3. 在内置浏览器查看文件；来源授予写权限后才启用可写挂载。
+4. 使用结束后上锁。重要修改先在桌面 VeraCrypt 回验，再用于正式数据。
+
+外置盘没有出现在选择器中时，可点“其他文件管理器”，或在能看到容器的管理器中使用“打开方式／分享 → 匿匣”。临时权限与只读状态会如实显示；MatePad Air 2025 / HarmonyOS 6.0、7.0 经卓易通的文件桥接仍需真机验证，见 [OTG 与卓易通指南](docs/storage-access.md)。
 
 <p align="center">
-  <a href="README.md">English README</a>
+<img src="演示图片/主界面.jpg" width="24%" alt="容器选择主界面" />
+<img src="演示图片/解锁.jpg" width="24%" alt="输入密码并解锁容器" />
+<img src="演示图片/容器内.jpg" width="24%" alt="容器内置文件浏览器" />
 </p>
 
-> [!WARNING]
-> 加密工具的信任建立在互通验证之上——请务必在**桌面 VeraCrypt** 中回验匿匣写出的容器，重要数据先备份。如果遇到 Bug、兼容性问题或异常行为，请及时反馈，欢迎提交 Issue，最好附上复现步骤、日志、截图和系统版本。
+## 能力与限制
 
-匿匣是一款安卓应用，让你在**没有 root** 的手机上打开 VeraCrypt / TrueCrypt 加密容器，浏览、读写里面的文件。
+| 范围 | 当前实现 |
+|---|---|
+| 文件系统 | FAT12/16/32、exFAT、NTFS；通过内置浏览器浏览和读写文件 |
+| 卷管理 | 创建、改密码/PIM/PRF/keyfile、卷头备份恢复、扩容；创建隐藏卷仅支持 FAT 外层 |
+| 密码学 | 使用上游 VeraCrypt 核心；创建界面提供 AES、Serpent、Twofish、Camellia、Kuznyechik 五个单算法及五个 PRF |
+| 系统文件选择器 | SAF DocumentsProvider 为只读；写操作走内置浏览器 |
+| 应用门禁 | Argon2id PIN、Panic 操作、生物识别和自动上锁；不能替代容器密码 |
+| 界面 | Compose Material 3、动态取色、浅/深/系统模式；现有 16 语言资源、英文回退及阿拉伯语 RTL |
+| root 可选项 | 块设备访问和明文文件暴露属于实验能力；普通文件容器无需 root |
 
-<p align="center">
-  <img src="%E6%BC%94%E7%A4%BA%E5%9B%BE%E7%89%87/%E4%B8%BB%E7%95%8C%E9%9D%A2.jpg" alt="主界面" width="24%" />
-  <img src="%E6%BC%94%E7%A4%BA%E5%9B%BE%E7%89%87/%E8%A7%A3%E9%94%81.jpg" alt="解锁" width="24%" />
-  <img src="%E6%BC%94%E7%A4%BA%E5%9B%BE%E7%89%87/%E5%AE%B9%E5%99%A8%E5%86%85.jpg" alt="容器内" width="24%" />
-</p>
+原生核心也包含级联和 Argon2id 容器派生代码；编入核心不等于每种组合都已通过界面验证。PIN 的 Argon2id 是独立功能，具体边界见 [上游说明](docs/upstream.md) 和 [测试矩阵](docs/testing.md)。
 
----
+NTFS 支持受已实现的磁盘结构约束，不能据此承诺压缩/加密文件、任意深度索引等完整 Windows NTFS 能力。当前实现初始 MFT 为 256 条记录，索引深度有上限。
 
-## 特色与优势
+当前卷头路径没有建立直接打开 TrueCrypt 原生格式的兼容保证；此类容器请先使用桌面工具转换并验证。系统盘加密、隐藏操作系统和无 root 内核挂载不在应用范围内。
 
-> 以下每一条都是匿匣区别于同类安卓加密工具的**核心差异化能力**，经实测验证。
+## 明文与隐私
 
-### 无 root · 纯用户态
-绝大多数安卓 VeraCrypt 方案要靠 root + 内核驱动（dm-crypt/FUSE）才能挂容器。匿匣**完全不需要**——纯用户态解析卷头、按需解密扇区、自研文件系统读写，任何 Android 6.0+ 设备开箱即用。
+普通浏览和 SAF 读取按扇区解密，不会为这些路径把整个容器解包。媒体播放和“用其它应用打开”会在应用缓存生成临时明文；关闭页面或上锁时尝试清理，但删除不等于安全擦除。
 
-### 全套 VeraCrypt 密码学
-**6 种加密算法**（AES / Serpent / Twofish / Camellia / Kuznyechik）+ **5 种级联组合**，**6 种哈希/KDF**（SHA-256 / SHA-512 / Whirlpool / Streebog / BLAKE2s / Argon2id）。密码学实现**直接采用 VeraCrypt 上游 C 源码**，不自写不魔改，保证字节级一致。
+主动导出和 root 文件暴露会在选定目标写出明文，接收文件的应用也可能保留副本。应用 Manifest 不请求联网权限；用户选用的文件提供方可能自行访问远程存储。
 
-### FAT / exFAT / NTFS 三种文件系统全自研
-不依赖任何第三方 FS 库——FAT12/16/32、exFAT、NTFS 读写**全部从零实现**。其中 **NTFS 造盘**按 MS 规范 + ntfs-3g 公开实现自研，是安卓平台上罕见的完整 NTFS 创建能力（含 512B~64KB 全簇大小，通过 Windows chkdsk 校验）。
+先用可丢弃容器副本验证写入兼容。历史真机结果不代表所有 Android 版本、设备和容器布局均已验证。
 
-### 桌面 VeraCrypt 字节级互通
-匿匣写的容器 → 桌面 VeraCrypt 直接打开；桌面 VeraCrypt 写的容器 → 匿匣直接读写。**唯一判据是互通**：加解密、卷头布局、keyfile 混入、文件系统结构全部与桌面 VeraCrypt 字节级对齐。
+## 开发更新
 
-### SAF DocumentsProvider 原生暴露
-通过安卓 **SAF** 把容器内文件系统暴露给系统文件管理器和任意支持 SAF 的应用——无需导出中转，其它应用可直接读取容器内文件。
+未发布：增加外部打开、单文件分享和其他文件管理器入口，修复临时写授权误判；同步工程恢复与 SAF 修复。完整记录见 [CHANGELOG](CHANGELOG.md)。
 
-### 安全增强一应俱全
-Argon2id PIN 门禁、Panic PIN 即时擦除、生物识别解锁、自动锁定（超时/息屏/切后台）、挂载期前台服务保活、明文不落盘（按扇区解密，整个容器不解开到磁盘）。
-
-### Material You + 16 国语言
-动态取色 + 6 种主题色 + 夜间模式；16 国语言含阿拉伯语 RTL。
-
-### 完全开源 · 完全免费
-**Apache 2.0** 开源协议，代码公开可审计，无付费版、无内购、无广告。
-
----
-
-## 它怎么做到无 root 的
-
-桌面版 VeraCrypt 靠内核驱动把容器挂成虚拟盘，安卓无 root 做不到。匿匣换一条纯用户态的路：
-
-1. 在 app 内解析卷头——读盐、用 PBKDF2 派生头密钥、解密卷头、取出主密钥，建立 XTS 解密上下文；
-2. 容器内部是个普通文件系统，匿匣在用户态自己读写这个文件系统；
-3. 通过内置文件浏览器直接浏览 / 预览 / 导出，并额外通过安卓 **SAF（Storage Access Framework）DocumentsProvider** 把文件系统暴露给系统文件管理器和其它应用。
-
-扇区按需解密——读哪个扇区才解哪个，整个容器不落地、不解开到磁盘。这是无 root 方案的核心。
-
-## 守本心
-
-匿匣是严格的 VeraCrypt 容器安卓解析器。加解密与卷格式行为必须与桌面 VeraCrypt **字节级一致**，唯一判据是**互通**：匿匣写的容器桌面 VeraCrypt 能开、桌面 VeraCrypt 写的匿匣能读。密码学实现只采用上游 VeraCrypt 的 C 源码，不自写不魔改；仅卷格式规范（keyfile 混入、卷头布局、文件系统结构）允许 Kotlin 复刻，且注释标明上游出处。
-
-## 当前能力
-
-- **打开容器**：读 + 写（新建 / 改写 / 删除文件，改动加密写回容器，桌面 VeraCrypt 可正常打开）
-- **内层文件系统**：FAT12 / FAT16 / FAT32 · exFAT · NTFS（全部自研读写，无第三方 FS 库）
-- **加密算法**：AES、Serpent、Twofish、Camellia、Kuznyechik 及其级联组合（全套编入）
-- **哈希 / KDF**：SHA-256、SHA-512、Whirlpool、Streebog、BLAKE2s、Argon2id
-- **卷操作**：创建新容器（熵采集 + 手指涂抹 + 随机池可视化）、改密码 / PIM / PRF / keyfile、隐藏卷解锁与创建、卷头备份恢复（救砖）、卷扩展
-- **keyfile 解锁**：字节级复刻 VeraCrypt KeyFilesApply
-- **内置文件浏览器**：目录导航、图片 / 文本预览、加密相册与媒体播放、导出到手机、用其它应用打开
-- **SAF 暴露**：任意支持 SAF 的应用可读取容器内文件
-- **安全增强**：Argon2id PIN 门禁、Panic PIN 即时擦除、生物识别解锁、自动锁定（超时 / 息屏 / 切后台）、挂载期前台服务保活
-- **界面**：Material You 动态取色 + 可选主题色 + 夜间模式；**16 国语言**（中英法德西日韩俄意葡荷阿拉伯印地土波越，含阿拉伯语 RTL）
-
----
-
-## 同类产品对比
-
-> 基于公开信息与实测。为客观起见，竞品不具名，以「产品 A」「产品 B」代称。
->
-> - **产品 A**：某商业加密容器应用（付费，闭源，支持多种加密格式）
-> - **产品 B**：某开源 VeraCrypt 安卓客户端（Apache 2.0，纯用户态，仅支持 FAT/exFAT）
-
-| 能力维度 | 匿匣 Sealchest | 产品 A | 产品 B |
-|:---|:---:|:---:|:---:|
-| **无需 root** | ✅ 完全纯用户态 | ⚠️ 部分场景需 root | ✅ 纯用户态 |
-| **VeraCrypt 容器读写** | ✅ 完整读写 | ✅ | ✅ 完整读写 |
-| **NTFS 读写（自研）** | ✅ 含造盘 + 全簇大小 | ❌ 依赖第三方库 | ❌ 不支持 |
-| **exFAT 读写（自研）** | ✅ | ⚠️ | ✅（FatFs 库） |
-| **FAT12/16/32 读写** | ✅ 自研 | ✅ | ✅（FatFs 库） |
-| **桌面 VeraCrypt 字节级互通** | ✅ 已验证 | ✅ | ✅ |
-| **6 种加密算法 + 5 种级联** | ✅ 全套 | ✅ | ✅ 全套 |
-| **6 种哈希/KDF（含 Argon2id）** | ✅ 全套 | ✅ | ⚠️ 容器 KDF 5 种，无 Argon2id |
-| **隐藏卷** | ✅ 解锁 + 创建 | ✅ | ✅ 解锁 + 创建 |
-| **Keyfile** | ✅ 字节级复刻 | ✅ | ✅ |
-| **SAF DocumentsProvider** | ✅ 原生暴露 | ⚠️ 有限 | ❌ |
-| **明文不落盘** | ✅ 按扇区解密 | ✅ | ✅ |
-| **Argon2id PIN 门禁** | ✅ | ❌ | ✅ |
-| **Panic PIN 即时擦除** | ✅ | ⚠️ | ✅ |
-| **生物识别解锁** | ✅ | ⚠️ | ✅ |
-| **自动锁定（超时/息屏/后台）** | ✅ | ✅ | ✅ |
-| **Material You 动态取色** | ✅ | ❌ | ✅ |
-| **多语言** | 16 国 | 有限 | 14 国 |
-| **最低 Android 版本** | 6.0（API 23） | 因厂商而异 | 10（API 29） |
-| **开源协议** | ✅ Apache 2.0 | ❌ 闭源 | ✅ Apache 2.0 |
-| **价格** | 免费 | 付费 / Lite 版 | 免费（Play Store 版有 Pro 内购） |
-
-> **小结**：匿匣在「NTFS 全簇自研 + SAF 暴露 + Argon2id 容器 KDF + 最低 Android 6.0 + 完全无内购」五项上具有明确的差异化优势。产品 A 功能面广但闭源付费；产品 B 同为开源纯用户态，但文件系统仅 FAT/exFAT、不支持 NTFS，且 minSdk 29 限制覆盖机型。
-
----
-
-## 兼容性
-
-- 最低 Android 6.0（API 23），覆盖 2015 年至今的设备
-- ABI：arm64-v8a、armeabi-v7a、x86_64（模拟器）
-
-## 不做（安卓形态边界）
-
-- 隐藏操作系统 / 系统盘预引导认证：安卓引导链与桌面根本不同，排除。
-- 内核级挂载（dm-crypt / FUSE 内核模块）：纯 app 层做不到。
+[参与开发](CONTRIBUTING.md) · [开发 SOP](docs/development.md) · [发布清单](docs/release.md)
 
 ## 许可
 
-匿匣自身代码采用 **Apache License 2.0**，全文见根目录 [`LICENSE`](LICENSE)。
+匿匣自有代码采用 [Apache License 2.0](LICENSE)。第三方组件保留原许可，见 [NOTICE](NOTICE) 与 [VeraCrypt 许可原文](app/src/main/assets/licenses/veracrypt-LICENSE.txt)。匿匣是独立项目，不隶属于 VeraCrypt 或 TrueCrypt。
 
-加解密核心移植自开源的 [VeraCrypt](https://www.veracrypt.fr/)（`src/Crypto`、`src/Volume`、`src/Common` 的纯 C 实现），该部分遵循 VeraCrypt 原有双许可：
-
-- **Apache License 2.0**（AM Crypto 修改部分）
-- **TrueCrypt License 3.0**（继承自 TrueCrypt 7.1a 部分）
-
-匿匣是独立产品，不隶属于、也不冒充 VeraCrypt 或 TrueCrypt 项目。所有原始版权声明保留于 `third_party/VeraCrypt`。
-
-## 作者
-
-恒烈 / EternalBlaze
-
-项目地址：<https://github.com/Henglie/Sealchest>
-
----
-
-<sub>关键词 / Keywords：VeraCrypt Android · TrueCrypt Android · 安卓 VeraCrypt · 无 root 挂载 · no-root mount · 加密容器 · encrypted container · XTS · 隐藏卷 hidden volume · keyfile · exFAT NTFS FAT · SAF DocumentsProvider · 明文不落盘 · on-the-fly decryption · 隐私加密 · privacy · Kuznyechik Serpent Twofish Camellia · Argon2id · 移动加密盘 · mobile crypto volume</sub>
+作者：恒烈 / Henglie / EternalBlaze。

@@ -1,0 +1,85 @@
+{
+  "schema": 1,
+  "versionSource": "app/build.gradle.kts",
+  "apk": {
+    "abis": [
+      "arm64-v8a",
+      "armeabi-v7a",
+      "x86_64"
+    ],
+    "nativeLibraries": [
+      "libsealchest.so",
+      "libc++_shared.so"
+    ],
+    "required": [
+      "AndroidManifest.xml",
+      "resources.arsc",
+      "classes.dex",
+      "assets/licenses/veracrypt-LICENSE.txt",
+      "assets/licenses/native-NOTICES.txt",
+      "assets/licenses/Sealchest-LICENSE.txt"
+    ]
+  },
+  "source": {
+    "include": [
+      "README.md",
+      "README.zh-CN.md",
+      "介绍文章.md",
+      "CONTRIBUTING.md",
+      "CHANGELOG.md",
+      "LICENSE",
+      "NOTICE",
+      ".gitignore",
+      ".gitattributes",
+      "build.gradle.kts",
+      "settings.gradle.kts",
+      "gradle.properties",
+      "gradlew",
+      "gradlew.bat",
+      "gradle/**/*",
+      "app/build.gradle.kts",
+      "app/proguard-rules.pro",
+      "app/src/main/**/*",
+      "app/src/test/**/*",
+      "app/src/androidTest/**/*",
+      "assets/**/*",
+      "演示图片/**/*",
+      "docs/*.md",
+      "tools/*.py",
+      "tools/*.json"
+    ],
+    "required": [
+      "README.md",
+      "CONTRIBUTING.md",
+      "NOTICE",
+      "LICENSE",
+      "gradlew",
+      "gradlew.bat",
+      "gradle/wrapper/gradle-wrapper.jar",
+      "app/src/main/AndroidManifest.xml",
+      "app/src/main/cpp/CMakeLists.txt",
+      "app/src/main/assets/licenses/veracrypt-LICENSE.txt",
+      "tools/upstream-lock.json",
+      "tools/check_project.py"
+    ],
+    "forbidden": [
+      "keystore.properties",
+      "local.properties",
+      "*.keystore",
+      "*.jks",
+      "*.log",
+      "*.apk",
+      "*.ps1",
+      "agent.md",
+      "AGENTS.md",
+      "PROGRESS.md",
+      "多Agent协作.md",
+      "资料/**",
+      "third_party/**",
+      "参考/**",
+      "**/build/**",
+      "**/.cxx/**",
+      "**/__pycache__/**"
+    ]
+  }
+}

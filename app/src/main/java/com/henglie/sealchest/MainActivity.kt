@@ -62,6 +62,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,12 +82,15 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.os.LocaleListCompat
+import androidx.core.net.toUri
 import com.henglie.sealchest.benchmark.BenchmarkScreen
 import com.henglie.sealchest.browse.BrowserScreen
 import com.henglie.sealchest.crypto.NativeBridge
 import com.henglie.sealchest.fs.SAFChannelOpener
 import com.henglie.sealchest.fs.VolumeFs
 import com.henglie.sealchest.core.AutoLock
+import com.henglie.sealchest.core.ContainerAccess
+import com.henglie.sealchest.core.ContainerIntents
 import com.henglie.sealchest.core.PinManager
 import com.henglie.sealchest.core.Settings
 import com.henglie.sealchest.fs.MountManager
@@ -96,6 +101,33 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
+    private var incomingContainer by mutableStateOf<ContainerIntents.Request?>(null)
+    private var requestId = 0L
+
+    private fun receiveContainer(intent: Intent) {
+        if (!ContainerIntents.isOpenAction(intent)) return
+        val uri = runCatching { ContainerIntents.fileUri(intent) }.getOrNull()
+        if (uri == null) {
+            android.widget.Toast.makeText(this, R.string.container_invalid_source, android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        incomingContainer = ContainerIntents.Request(++requestId, uri, intent.flags)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receiveContainer(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putLong("container_request_id", requestId)
+        incomingContainer?.let {
+            outState.putString("container_pending_uri", it.uri.toString())
+            outState.putInt("container_pending_flags", it.grantFlags)
+        }
+    }
     // 任何触摸/滑动都重置自动锁定计时（见 AutoLock）。挂载时才真正计时。
     override fun onUserInteraction() {
         super.onUserInteraction()
@@ -104,6 +136,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            receiveContainer(intent)
+        } else {
+            requestId = savedInstanceState.getLong("container_request_id")
+            savedInstanceState.getString("container_pending_uri")?.let {
+                incomingContainer = ContainerIntents.Request(requestId, it.toUri(), savedInstanceState.getInt("container_pending_flags"))
+            }
+        }
         enableEdgeToEdge()
         setContent {
             val ctx = LocalContext.current
@@ -129,6 +169,14 @@ class MainActivity : AppCompatActivity() {
                 }
                 var creating by remember { mutableStateOf(false) }
                 var createMsg by remember { mutableStateOf<String?>(null) }
+
+                // External requests wait behind the PIN gate and ongoing screens/operations.
+                // Do not cancel a write or discard the current browser just because another app sent a file.
+                LaunchedEffect(incomingContainer?.id, pinUnlocked, showBrowser, showCreate) {
+                    if (incomingContainer != null && pinUnlocked && (showBrowser || showCreate)) {
+                        android.widget.Toast.makeText(ctx, R.string.container_pending_open, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
 
                 // 返回键拦截：建卷向导 / 浏览器 开启时，返回键关闭子屏而非退出 App。
                 BackHandler(enabled = showCreate || showBrowser) {
@@ -200,7 +248,13 @@ class MainActivity : AppCompatActivity() {
                             // 采集完参数：暂存 + 启动建文件。默认文件名不带后缀（用户自行决定）。
                             pendingParams = params
                             createMsg = null
-                            createFileLauncher.launch("sealchest-container")
+                            try {
+                                createFileLauncher.launch("sealchest-container")
+                            } catch (_: android.content.ActivityNotFoundException) {
+                                params.password.fill(0)
+                                pendingParams = null
+                                createMsg = ctx.getString(R.string.container_no_picker)
+                            }
                         },
                     )
                 } else if (showBrowser && MountManager.isMounted) {
@@ -209,6 +263,8 @@ class MainActivity : AppCompatActivity() {
                     HomeScreen(
                         onBrowse = { showBrowser = true },
                         onCreateVolume = { showCreate = true; createMsg = null },
+                        incoming = incomingContainer,
+                        onIncomingHandled = { id -> if (incomingContainer?.id == id) incomingContainer = null },
                     )
                 }
             }
@@ -277,7 +333,12 @@ private val CREATE_PRF_OPTIONS = listOf(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
+private fun HomeScreen(
+    onBrowse: () -> Unit,
+    onCreateVolume: () -> Unit,
+    incoming: ContainerIntents.Request?,
+    onIncomingHandled: (Long) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -286,8 +347,12 @@ private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
     val mount = remember(mountToken) { MountManager.currentMount() }
 
     // 选中的待解锁容器。
-    var pickedUri by remember { mutableStateOf<Uri?>(null) }
-    var pickedName by remember { mutableStateOf("") }
+    var pickedUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var pickedName by rememberSaveable { mutableStateOf("") }
+    var temporaryAccess by rememberSaveable { mutableStateOf(false) }
+    var selecting by remember { mutableStateOf(false) }
+    var replacement by remember { mutableStateOf<ContainerAccess.Selection?>(null) }
+    var replacementRequestId by remember { mutableStateOf<Long?>(null) }
     var favTick by remember { mutableStateOf(0) }
 
     var password by remember { mutableStateOf("") }
@@ -308,9 +373,9 @@ private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
     var renameFavoriteUri by remember { mutableStateOf<String?>(null) }
     var renameFavoriteText by remember { mutableStateOf("") }
     // 是否以可写方式挂载。选中容器若拿到写权限则默认开（读写），拿不到自动回落只读。
-    var mountWritable by remember { mutableStateOf(Settings.defaultMountWritable(context)) }
-    // 选中的 URI 是否实际拿到了可持久化写权限（源 provider 未必授予）。
-    var uriWritable by remember { mutableStateOf(false) }
+    var mountWritable by rememberSaveable { mutableStateOf(Settings.defaultMountWritable(context)) }
+    // 实际打开 rw 成功才可写；是否持久化是另一个状态。
+    var uriWritable by rememberSaveable { mutableStateOf(false) }
     // 选中的 keyfile URI 列表（可多选，顺序无关）。空 = 仅密码解锁。keyfile 只读内容、
     // 不持久化权限（解锁当次读完即弃），故存 URI 不存内容，解锁时才 SAF 读字节混入。
     var keyfileUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
@@ -619,32 +684,126 @@ private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
         }
     }
 
-    val picker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            // 读权限必须拿到（DocumentsProvider 后续跨进程读容器密文），单独 take。
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
+    fun applySelection(selection: ContainerAccess.Selection) {
+        pickedUri = selection.uri
+        pickedName = selection.name
+        uriWritable = selection.writable
+        temporaryAccess = selection.temporary
+        mountWritable = selection.writable && Settings.defaultMountWritable(context)
+        password = ""
+        pim = ""
+        prfIndex = Settings.defaultPrfIndex(context)
+        keyfileUris = emptyList()
+        error = null
+    }
+
+    val operationBusy = unlocking || headerBusy || changePwdBusy || createHiddenBusy ||
+        expandBusy || blockDeviceBusy || exposeBusy
+
+    fun selectContainer(uri: Uri, flags: Int = 0, incomingId: Long? = null) {
+        if (operationBusy || selecting || replacement != null) return
+        selecting = true
+        error = null
+        scope.launch {
+            try {
+                val selection = withContext(Dispatchers.IO) {
+                    ContainerAccess.inspect(context, uri, flags)
+                }
+                if (MountManager.isMounted) {
+                    replacement = selection
+                    replacementRequestId = incomingId
+                } else {
+                    applySelection(selection)
+                    incomingId?.let(onIncomingHandled)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = context.getString(when (failure) {
+                    is ContainerAccess.StreamOnly -> R.string.container_stream_only
+                    is ContainerAccess.InvalidSource -> R.string.container_invalid_source
+                    else -> R.string.container_open_failed
+                })
+                incomingId?.let(onIncomingHandled)
+            } finally {
+                selecting = false
             }
-            // 写权限额外单独尝试：源 provider 不授予写时这里失败，不连累读权限，
-            // 只是 uriWritable 保持 false → 可写勾选不可用。
-            uriWritable = runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                )
-            }.isSuccess
-            // 拿到写权限且默认读写则可写打开，否则只读（X13：默认挂载模式偏好 + 实际权限双门控）。
-            mountWritable = uriWritable && Settings.defaultMountWritable(context)
-            // 换选容器时清空 keyfile：不同容器 keyfile 组不同，残留会导致误开卷失败。
-            keyfileUris = emptyList()
-            pickedUri = uri
-            pickedName = queryDisplayName(context, uri) ?: uri.lastPathSegment
-                ?: context.getString(R.string.mount_default_container)
-            error = null
         }
+    }
+
+    // StartActivityForResult preserves the actual URI permission flags returned by the provider.
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            val data = result.data
+            val uri = data?.data ?: data?.clipData?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.uri
+            if (uri != null) selectContainer(uri, data?.flags ?: 0)
+            else error = context.getString(R.string.container_invalid_source)
+        }
+    }
+
+    fun launchContainerPicker(otherFileManager: Boolean = false) {
+        if (operationBusy || selecting || replacement != null) return
+        try {
+            val intent = ContainerIntents.picker(otherFileManager)
+            if (intent.resolveActivity(context.packageManager) == null) {
+                if (!otherFileManager) launchContainerPicker(true)
+                else error = context.getString(R.string.container_no_picker)
+                return
+            }
+            picker.launch(if (otherFileManager) Intent.createChooser(intent, context.getString(R.string.container_other_picker)) else intent)
+        } catch (_: android.content.ActivityNotFoundException) {
+            if (!otherFileManager) launchContainerPicker(true)
+            else error = context.getString(R.string.container_no_picker)
+        } catch (_: SecurityException) {
+            error = context.getString(R.string.container_open_failed)
+        }
+    }
+
+    var showStorageHelp by remember { mutableStateOf(false) }
+    val canHandleIncoming = !operationBusy && !selecting && replacement == null &&
+        !showAbout && !showSettings && !showBenchmark && !showHeaderTool &&
+        !showChangePwd && !showCreateHidden && !showExpandVolume && !showBlockDevice &&
+        !showExpose && !showRescueManager && !showRescueMgr
+    LaunchedEffect(incoming?.id, canHandleIncoming) {
+        if (incoming != null && canHandleIncoming) selectContainer(incoming.uri, incoming.grantFlags, incoming.id)
+    }
+
+    replacement?.let { candidate ->
+        AlertDialog(
+            onDismissRequest = {
+                replacement = null
+                replacementRequestId?.let(onIncomingHandled)
+                replacementRequestId = null
+            },
+            title = { Text(stringResource(R.string.container_switch_title)) },
+            text = { Text(stringResource(R.string.container_switch_message)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    MountManager.lock(context)
+                    mountToken++
+                    applySelection(candidate)
+                    replacement = null
+                    replacementRequestId?.let(onIncomingHandled)
+                    replacementRequestId = null
+                }) { Text(stringResource(R.string.ok)) }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    replacement = null
+                    replacementRequestId?.let(onIncomingHandled)
+                    replacementRequestId = null
+                }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
+
+    if (showStorageHelp) {
+        AlertDialog(
+            onDismissRequest = { showStorageHelp = false },
+            title = { Text(stringResource(R.string.container_storage_help_title)) },
+            text = { Text(stringResource(R.string.container_storage_help)) },
+            confirmButton = { TextButton(onClick = { showStorageHelp = false }) { Text(stringResource(R.string.ok)) } },
+        )
     }
 
     // 返回键：关于/设置页 → 回主屏；主屏 → 「再按一次退出」提示。
@@ -747,13 +906,21 @@ private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
                 )
                 Spacer(Modifier.weight(1.2f))
                 Button(
-                    onClick = { picker.launch(arrayOf("*/*")) },
+                    onClick = { launchContainerPicker() },
+                    enabled = !selecting && !operationBusy,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 52.dp),
                 ) {
                     Text(stringResource(R.string.home_pick_container))
                 }
+                ContainerPickerAlternatives(
+                    enabled = !selecting && !operationBusy,
+                    onOther = { launchContainerPicker(true) },
+                    onHelp = { showStorageHelp = true },
+                )
+                if (selecting) Text(stringResource(R.string.container_checking))
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Spacer(Modifier.height(12.dp))
                 OutlinedButton(
                     onClick = onCreateVolume,
@@ -784,23 +951,8 @@ private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
                                     text = fav.name,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .clickable {
-                                            val u = Uri.parse(fav.uri)
-                                            uriWritable = runCatching {
-                                                context.contentResolver.takePersistableUriPermission(
-                                                    u, Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                                                )
-                                            }.isSuccess
-                                            runCatching {
-                                                context.contentResolver.takePersistableUriPermission(
-                                                    u, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                                )
-                                            }
-            mountWritable = uriWritable && Settings.defaultMountWritable(context)
-                                            keyfileUris = emptyList()
-                                            pickedUri = u
-                                            pickedName = fav.name
-                                            error = null
+                                        .clickable(enabled = !selecting && !operationBusy) {
+                                            selectContainer(Uri.parse(fav.uri))
                                         },
                                 )
                                 TextButton(onClick = {
@@ -853,6 +1005,8 @@ private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
             val m = mount
             if (m != null && !m.closed) {
                 // ---- 已挂载态 ----
+                if (selecting) Text(stringResource(R.string.container_checking))
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 MountedPanel(
                     mount = m,
                     fs = m.fs,
@@ -873,13 +1027,25 @@ private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
             } else {
                 // ---- 未挂载态：选容器 + 解锁 ----
                 OutlinedButton(
-                    onClick = { picker.launch(arrayOf("*/*")) },
+                    onClick = { launchContainerPicker() },
+                    enabled = !selecting && !operationBusy,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
                         if (pickedUri == null) stringResource(R.string.home_pick_container)
                         else pickedName
                     )
+                }
+
+                ContainerPickerAlternatives(
+                    enabled = !selecting && !operationBusy,
+                    onOther = { launchContainerPicker(true) },
+                    onHelp = { showStorageHelp = true },
+                )
+                if (selecting) Text(stringResource(R.string.container_checking))
+                if (pickedUri == null) error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (pickedUri != null && temporaryAccess) {
+                    Text(stringResource(R.string.container_temporary_access), style = MaterialTheme.typography.bodySmall)
                 }
 
                 // 创建新容器入口：仅未选容器时显示，与「选已有容器」并列。
@@ -910,23 +1076,8 @@ private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
                                         text = fav.name,
                                         modifier = Modifier
                                             .weight(1f)
-                                            .clickable {
-                                                val u = Uri.parse(fav.uri)
-                                                uriWritable = runCatching {
-                                                    context.contentResolver.takePersistableUriPermission(
-                                                        u, Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                                                    )
-                                                }.isSuccess
-                                                runCatching {
-                                                    context.contentResolver.takePersistableUriPermission(
-                                                        u, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                                    )
-                                                }
-            mountWritable = uriWritable && Settings.defaultMountWritable(context)
-                                                keyfileUris = emptyList()
-                                                pickedUri = u
-                                                pickedName = fav.name
-                                                error = null
+                                            .clickable(enabled = !selecting && !operationBusy) {
+                                                selectContainer(Uri.parse(fav.uri))
                                             },
                                     )
                                     TextButton(onClick = {
@@ -1133,7 +1284,7 @@ private fun HomeScreen(onBrowse: () -> Unit, onCreateVolume: () -> Unit) {
                             }
                         },
                         // 纯 keyfile 解锁：VC 允许空密码 + keyfile。有 keyfile 时放开空密码。
-                        enabled = !unlocking && (password.isNotEmpty() || keyfileUris.isNotEmpty()),
+                        enabled = !unlocking && !selecting && (password.isNotEmpty() || keyfileUris.isNotEmpty()),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         if (unlocking) {
@@ -2407,6 +2558,14 @@ private fun launchBrowse(context: android.content.Context) {
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     runCatching { context.startActivity(intent) }
+}
+
+@Composable
+private fun ContainerPickerAlternatives(enabled: Boolean, onOther: () -> Unit, onHelp: () -> Unit) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+        TextButton(onClick = onOther, enabled = enabled) { Text(stringResource(R.string.container_other_picker)) }
+        TextButton(onClick = onHelp) { Text(stringResource(R.string.container_storage_help_title)) }
+    }
 }
 
 /** 从 SAF URI 查显示名。 */

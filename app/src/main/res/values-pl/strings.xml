@@ -344,4 +344,17 @@
 <string name="settings_theme_mode">Tryb motywu</string>
     <string name="theme_mode_light">Jasny</string>
     <string name="theme_mode_dark">Ciemny</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">Inny menedżer plików</string>
+    <string name="container_storage_help_title">Nie widać dysku zewnętrznego?</string>
+    <string name="container_storage_help">Wybierz kontener w menedżerze widzącym dysk, a następnie Otwórz za pomocą lub Udostępnij → Sealchest. Jeśli HarmonyOS nie przekazuje pliku, spróbuj menedżera w 卓易通. Nie udostępnia to dysku niewidocznego dla Androida.</string>
+    <string name="container_no_picker">Brak selektora plików. Użyj Otwórz za pomocą lub Udostępnij → Sealchest w menedżerze plików.</string>
+    <string name="container_invalid_source">Wybierz jeden plik kontenera z prawem odczytu.</string>
+    <string name="container_open_failed">Brak dostępu. Podłącz ponownie dysk lub ponownie otwórz/udostępnij plik.</string>
+    <string name="container_stream_only">Źródło udostępnia tylko strumień. Skopiuj zaszyfrowany kontener do dostępnej pamięci lokalnej i otwórz kopię; oryginał nie zostanie zmieniony.</string>
+    <string name="container_temporary_access">Dostęp tymczasowy. Jeśli ulubiony wpis przestanie działać, wybierz lub udostępnij plik ponownie.</string>
+    <string name="container_pending_open">Kontener oczekuje. Zakończ bieżącą operację i wróć do ekranu głównego.</string>
+    <string name="container_switch_title">Otworzyć inny kontener?</string>
+    <string name="container_switch_message">Bieżący kontener zostanie zablokowany. Kontynuować z otrzymanym plikiem i podać jego hasło?</string>
+    <string name="container_checking">Sprawdzanie dostępu…</string>
 </resources>

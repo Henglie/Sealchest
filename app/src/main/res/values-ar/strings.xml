@@ -340,4 +340,17 @@
 <string name="settings_theme_mode">وضع السمة</string>
     <string name="theme_mode_light">فاتح</string>
     <string name="theme_mode_dark">داكن</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">مدير ملفات آخر</string>
+    <string name="container_storage_help_title">لا يظهر القرص الخارجي؟</string>
+    <string name="container_storage_help">اختر الحاوية في مدير ملفات يرى القرص، ثم فتح باستخدام أو مشاركة ← Sealchest. إذا لم يمرر HarmonyOS الملف، جرّب مدير ملفات داخل 卓易通. هذا لا يتيح لأندرويد الوصول إلى قرص لا يراه.</string>
+    <string name="container_no_picker">لا يوجد منتقي ملفات. استخدم فتح باستخدام أو مشاركة ← Sealchest من مدير ملفات.</string>
+    <string name="container_invalid_source">اختر ملف حاوية واحدًا مع إذن القراءة.</string>
+    <string name="container_open_failed">تعذر الوصول. أعد توصيل القرص أو افتح الملف أو شاركه مجددًا.</string>
+    <string name="container_stream_only">يوفر هذا المصدر تدفقًا فقط. انسخ الحاوية المشفرة إلى تخزين محلي متاح وافتح النسخة؛ لن يتغير الأصل.</string>
+    <string name="container_temporary_access">الوصول مؤقت. إذا توقف الإدخال المحفوظ عن العمل، اختر الملف أو شاركه مجددًا.</string>
+    <string name="container_pending_open">هناك حاوية بانتظارك. أكمل العملية الحالية ثم عد إلى الشاشة الرئيسية.</string>
+    <string name="container_switch_title">فتح حاوية أخرى؟</string>
+    <string name="container_switch_message">ستُقفل الحاوية الحالية. هل تريد متابعة الملف المستلم وإدخال كلمة مروره؟</string>
+    <string name="container_checking">جارٍ التحقق من الوصول…</string>
 </resources>

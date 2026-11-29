@@ -6,37 +6,39 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// 正式签名凭据从 keystore.properties 读取（该文件不入 git）。缺失时回退到 debug 签名，
-// 便于无凭据环境（如 CI 或他人克隆）仍能出 debug 包。
+// 正式签名凭据只从本机文件读取；缺失时 release 保持未签名，debug 仍可独立构建。
 val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
 }
+val hasReleaseSigning = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    .all { !keystoreProps.getProperty(it).isNullOrBlank() }
 
 android {
     namespace = "com.henglie.sealchest"
-    // 本机仅装 android-36，对齐免再下载。minSdk 23 = Android 6.0，覆盖 2015 至今。
+    // 项目锁定的 SDK 基线；本机安装状态不作为版本来源。
     compileSdk = 36
 
-    // 本机实装 NDK r30。显式 pin，避免 Gradle 去找其它未装版本。
+    // 与已移植的 native 核心配套，按此版本准备 SDK。
     ndkVersion = "30.0.14904198"
 
     defaultConfig {
         applicationId = "com.henglie.sealchest"
         minSdk = 23
         targetSdk = 36
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // 版本号：0.3（2026-07-24 恒烈授权升级：NTFS 桌面 VeraCrypt 全簇互通达标——
         //   8K VC 容器真机 chkdsk 三阶段零错误，8K/16K/32K/64K 独立裁判字节验证通过，
         //   cpib 根因修复，详见 NTFS_修复进展_0720.md）。
         // 0.2（2026-07-11 恒烈授权：UI 改进 + 16 国语言 + 酒红色锁图标）。
         // 日常功能开发、bug 修复一律不动版本号；仅「同步上游 VeraCrypt」或「重大互通里程碑」
-        // 且经恒烈同意时才可升，且改前必须问过恒烈（见 上游同步与供应链安全.md「版本号纪律」）。
+        // 且经恒烈同意时才可升。版本与同步流程见 docs/development.md。
         versionCode = 6
         versionName = "0.3"
 
         // 供应链透明信息：把「编进这个 APK 的上游 VeraCrypt 到底是哪个版本 / commit」
         // 与构建环境编入 BuildConfig，关于页直接读，单一真相源与实际构建绑定。
-        // 同步上游后必须同步改这几项（见 上游同步与供应链安全.md「当前锁定版本」）。
+        // 同步上游后必须核对这些字段；流程见 docs/upstream.md。
         buildConfigField("String", "VC_UPSTREAM_VERSION", "\"1.26.29\"")
         buildConfigField("String", "VC_UPSTREAM_COMMIT", "\"21dba20af41101e59c36bf9a29c26af2870d30b3\"")
         buildConfigField("String", "VC_UPSTREAM_REPO", "\"github.com/veracrypt/VeraCrypt\"")
@@ -68,7 +70,7 @@ android {
     signingConfigs {
         // 正式发行签名。凭据从 keystore.properties 读（不入版本控制）；缺文件时留空，
         // release 构建会回退到未签名——本机发行前须确保 keystore.properties 就位。
-        if (keystoreProps.containsKey("storeFile")) {
+        if (hasReleaseSigning) {
             create("release") {
                 storeFile = file(keystoreProps.getProperty("storeFile"))
                 storePassword = keystoreProps.getProperty("storePassword")
@@ -86,8 +88,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            // 正式签名：keystore.properties 就位时用 release 配置，否则回退 debug（仅本机调试）。
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            // 无正式凭据时生成 unsigned APK，禁止把 debug 证书伪装成发行签名。
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -163,4 +165,6 @@ dependencies {
     implementation(libs.androidx.biometric)
 
     testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.junit)
 }

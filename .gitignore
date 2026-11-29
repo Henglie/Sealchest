@@ -33,6 +33,9 @@ third_party/
 多Agent协作.md
 _commit_msg.txt
 PROGRESS.md
+agent.md
+AGENTS.md
+资料/工程留存/
 NTFS_修复进展_0720.md
 
 # 竞品参考代码（仅本地分析用，不入仓库）
@@ -57,6 +60,7 @@ _xcs3_local/
 
 # 本机启动器脚本
 *.cmd
+/启动*.ps1
 
 # 签名密钥与凭据（绝不入仓库；丢失无法给已发布 app 出更新，须离线妥善备份）
 *.keystore

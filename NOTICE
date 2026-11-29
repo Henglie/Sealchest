@@ -1,0 +1,19 @@
+Sealchest / 匿匣
+Copyright 2026 Henglie / EternalBlaze
+
+Sealchest's own source is licensed under Apache License 2.0 (LICENSE).
+The bundled VeraCrypt-derived code retains its original notices and licenses.
+This is an independent application, not an official VeraCrypt or TrueCrypt product.
+
+VeraCrypt source: https://github.com/veracrypt/VeraCrypt
+Pinned identity and hashes: tools/upstream-lock.json
+Bundled source: app/src/main/cpp/veracrypt/
+VeraCrypt license: app/src/main/assets/licenses/veracrypt-LICENSE.txt
+Source copyright/license headers: app/src/main/assets/licenses/native-NOTICES.txt
+Application Apache license: app/src/main/assets/licenses/Sealchest-LICENSE.txt
+
+AndroidX / Compose / Media3 / Kotlin and their transitive components retain their
+upstream notices. Bouncy Castle is used for PIN derivation, separate from the
+VeraCrypt container core. Dependency versions are in gradle/libs.versions.toml.
+A release must also verify notices for the actual resolved dependency graph;
+the native notice collection is not a claim of a complete binary dependency audit.

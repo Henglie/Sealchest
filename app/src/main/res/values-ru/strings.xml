@@ -344,4 +344,17 @@
 <string name="settings_theme_mode">Режим темы</string>
     <string name="theme_mode_light">Светлая</string>
     <string name="theme_mode_dark">Тёмная</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">Другой файловый менеджер</string>
+    <string name="container_storage_help_title">Не виден внешний диск?</string>
+    <string name="container_storage_help">Выберите контейнер в менеджере, который видит диск, затем Открыть с помощью или Поделиться → Sealchest. Если HarmonyOS не передаёт файл, попробуйте менеджер внутри 卓易通. Это не открывает Android доступ к невидимому диску.</string>
+    <string name="container_no_picker">Нет средства выбора файлов. Используйте Открыть с помощью или Поделиться → Sealchest в файловом менеджере.</string>
+    <string name="container_invalid_source">Выберите один файл контейнера с разрешением на чтение.</string>
+    <string name="container_open_failed">Нет доступа. Подключите диск заново или повторно откройте/передайте файл.</string>
+    <string name="container_stream_only">Источник предоставляет только поток. Скопируйте зашифрованный контейнер в доступное локальное хранилище и откройте копию; оригинал не изменится.</string>
+    <string name="container_temporary_access">Доступ временный. Если сохранённый пункт перестанет работать, выберите или передайте файл снова.</string>
+    <string name="container_pending_open">Контейнер ожидает. Завершите текущую операцию и вернитесь на главный экран.</string>
+    <string name="container_switch_title">Открыть другой контейнер?</string>
+    <string name="container_switch_message">Текущий контейнер будет заблокирован. Продолжить с полученным файлом и ввести его пароль?</string>
+    <string name="container_checking">Проверка доступа…</string>
 </resources>

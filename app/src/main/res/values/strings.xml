@@ -339,4 +339,17 @@
     <string name="benchmark_running">Testing %1$s…</string>
     <string name="benchmark_entry">Benchmark</string>
     <string name="benchmark_unit">MB/s</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">Other file manager</string>
+    <string name="container_storage_help_title">Can\'t find the external drive?</string>
+    <string name="container_storage_help">In a file manager that can see the drive, select the container and choose Open with or Share → Sealchest. On HarmonyOS, if the system cannot pass the file to Sealchest, try a file manager inside 卓易通. This does not give the Android environment direct access to a drive it cannot see.</string>
+    <string name="container_no_picker">No file picker is available. Open a file manager and use Open with or Share → Sealchest.</string>
+    <string name="container_invalid_source">Select one container file shared with read access.</string>
+    <string name="container_open_failed">Cannot access this file. Reconnect the drive or open/share the file again from its file manager.</string>
+    <string name="container_stream_only">This source only provides a stream. Copy the encrypted container to accessible local storage and open that copy; the original will not be edited.</string>
+    <string name="container_temporary_access">Access is temporary. If the saved entry stops working, select or share the file again.</string>
+    <string name="container_pending_open">A container is waiting. Finish the current operation, then return to the home screen.</string>
+    <string name="container_switch_title">Open another container?</string>
+    <string name="container_switch_message">The current container will be locked. Continue to select the received file and enter its password?</string>
+    <string name="container_checking">Checking file access…</string>
 </resources>

@@ -344,4 +344,17 @@
 <string name="settings_theme_mode">Modo de tema</string>
     <string name="theme_mode_light">Claro</string>
     <string name="theme_mode_dark">Escuro</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">Outro gerenciador de arquivos</string>
+    <string name="container_storage_help_title">Unidade externa não aparece?</string>
+    <string name="container_storage_help">Selecione o contêiner em um gerenciador que veja a unidade e use Abrir com ou Compartilhar → Sealchest. Se o HarmonyOS não entregar o arquivo, tente um gerenciador dentro de 卓易通. Isso não dá acesso a uma unidade invisível para o Android.</string>
+    <string name="container_no_picker">Nenhum seletor disponível. Use Abrir com ou Compartilhar → Sealchest em um gerenciador.</string>
+    <string name="container_invalid_source">Selecione um único contêiner com permissão de leitura.</string>
+    <string name="container_open_failed">Arquivo inacessível. Reconecte a unidade ou abra/compartilhe o arquivo novamente.</string>
+    <string name="container_stream_only">Esta fonte oferece apenas um fluxo. Copie o contêiner criptografado para um armazenamento local acessível e abra a cópia; o original não será alterado.</string>
+    <string name="container_temporary_access">Acesso temporário. Se o favorito parar de funcionar, selecione ou compartilhe o arquivo novamente.</string>
+    <string name="container_pending_open">Há um contêiner aguardando. Conclua a operação e volte à tela inicial.</string>
+    <string name="container_switch_title">Abrir outro contêiner?</string>
+    <string name="container_switch_message">O contêiner atual será bloqueado. Continuar com o arquivo recebido e inserir a senha dele?</string>
+    <string name="container_checking">Verificando acesso…</string>
 </resources>

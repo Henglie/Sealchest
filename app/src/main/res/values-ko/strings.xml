@@ -344,4 +344,17 @@
 <string name="settings_theme_mode">테마 모드</string>
     <string name="theme_mode_light">밝게</string>
     <string name="theme_mode_dark">어둡게</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">다른 파일 관리자</string>
+    <string name="container_storage_help_title">외장 드라이브가 안 보이나요?</string>
+    <string name="container_storage_help">드라이브가 보이는 파일 관리자에서 컨테이너를 선택하고 다른 앱으로 열기 또는 공유 → Sealchest를 선택하세요. HarmonyOS에서 파일을 전달할 수 없다면 卓易通 안의 파일 관리자를 시도하세요. Android 환경에 보이지 않는 드라이브에 직접 접근하는 기능은 아닙니다.</string>
+    <string name="container_no_picker">파일 선택기가 없습니다. 파일 관리자에서 다른 앱으로 열기 또는 공유 → Sealchest를 사용하세요.</string>
+    <string name="container_invalid_source">읽기 권한이 있는 컨테이너 파일 하나를 선택하세요.</string>
+    <string name="container_open_failed">파일에 접근할 수 없습니다. 드라이브를 다시 연결하거나 파일 관리자에서 다시 열기/공유하세요.</string>
+    <string name="container_stream_only">이 소스는 스트림만 제공합니다. 암호화된 컨테이너를 접근 가능한 로컬 저장소에 복사한 뒤 복사본을 여세요. 원본은 변경되지 않습니다.</string>
+    <string name="container_temporary_access">임시 접근 권한입니다. 저장한 항목이 열리지 않으면 파일을 다시 선택하거나 공유하세요.</string>
+    <string name="container_pending_open">컨테이너를 받았습니다. 현재 작업을 마친 뒤 홈 화면으로 돌아오세요.</string>
+    <string name="container_switch_title">다른 컨테이너를 열까요?</string>
+    <string name="container_switch_message">현재 컨테이너가 잠깁니다. 받은 파일을 선택하고 암호를 입력할까요?</string>
+    <string name="container_checking">파일 접근 권한 확인 중…</string>
 </resources>

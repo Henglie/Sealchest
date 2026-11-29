@@ -344,4 +344,17 @@
 <string name="settings_theme_mode">Themamodus</string>
     <string name="theme_mode_light">Licht</string>
     <string name="theme_mode_dark">Donker</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">Andere bestandsbeheerder</string>
+    <string name="container_storage_help_title">Externe schijf niet zichtbaar?</string>
+    <string name="container_storage_help">Selecteer de container in een bestandsbeheerder die de schijf ziet en kies Openen met of Delen → Sealchest. Probeer bij overdrachtsproblemen in HarmonyOS een bestandsbeheerder binnen 卓易通. Dit maakt een voor Android onzichtbare schijf niet toegankelijk.</string>
+    <string name="container_no_picker">Geen bestandskiezer beschikbaar. Gebruik Openen met of Delen → Sealchest in een bestandsbeheerder.</string>
+    <string name="container_invalid_source">Selecteer één containerbestand met leestoegang.</string>
+    <string name="container_open_failed">Geen toegang. Sluit de schijf opnieuw aan of open/deel het bestand opnieuw.</string>
+    <string name="container_stream_only">Deze bron biedt alleen een stroom. Kopieer de versleutelde container naar toegankelijke lokale opslag en open de kopie; het origineel wordt niet gewijzigd.</string>
+    <string name="container_temporary_access">Tijdelijke toegang. Selecteer of deel het bestand opnieuw als de favoriet niet meer werkt.</string>
+    <string name="container_pending_open">Er wacht een container. Rond de huidige bewerking af en ga terug naar het startscherm.</string>
+    <string name="container_switch_title">Andere container openen?</string>
+    <string name="container_switch_message">De huidige container wordt vergrendeld. Doorgaan met het ontvangen bestand en het wachtwoord invoeren?</string>
+    <string name="container_checking">Bestandstoegang controleren…</string>
 </resources>

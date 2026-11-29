@@ -340,4 +340,17 @@
 <string name="settings_theme_mode">Designmodus</string>
     <string name="theme_mode_light">Hell</string>
     <string name="theme_mode_dark">Dunkel</string>
+    <!-- External container and alternative picker entry -->
+    <string name="container_other_picker">Anderer Dateimanager</string>
+    <string name="container_storage_help_title">Externes Laufwerk fehlt?</string>
+    <string name="container_storage_help">Wählen Sie den Container in einem Dateimanager, der das Laufwerk anzeigt, und dann Öffnen mit oder Teilen → Sealchest. Falls HarmonyOS die Datei nicht übergibt, versuchen Sie einen Dateimanager in 卓易通. Ein für Android unsichtbares Laufwerk wird dadurch nicht zugänglich.</string>
+    <string name="container_no_picker">Keine Dateiauswahl verfügbar. Nutzen Sie Öffnen mit oder Teilen → Sealchest in einem Dateimanager.</string>
+    <string name="container_invalid_source">Wählen Sie eine Containerdatei mit Leseberechtigung.</string>
+    <string name="container_open_failed">Kein Zugriff. Verbinden Sie das Laufwerk erneut oder öffnen/teilen Sie die Datei erneut.</string>
+    <string name="container_stream_only">Diese Quelle liefert nur einen Datenstrom. Kopieren Sie den verschlüsselten Container in zugänglichen lokalen Speicher und öffnen Sie die Kopie; das Original bleibt unverändert.</string>
+    <string name="container_temporary_access">Temporärer Zugriff. Falls der gespeicherte Eintrag nicht mehr funktioniert, wählen oder teilen Sie die Datei erneut.</string>
+    <string name="container_pending_open">Ein Container wartet. Beenden Sie den aktuellen Vorgang und kehren Sie zur Startseite zurück.</string>
+    <string name="container_switch_title">Anderen Container öffnen?</string>
+    <string name="container_switch_message">Der aktuelle Container wird gesperrt. Mit der empfangenen Datei fortfahren und deren Passwort eingeben?</string>
+    <string name="container_checking">Dateizugriff wird geprüft…</string>
 </resources>

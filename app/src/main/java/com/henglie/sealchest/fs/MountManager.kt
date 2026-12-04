@@ -36,7 +36,7 @@ object MountManager {
     class Mount internal constructor(
         val mountId: Long,
         val displayName: String,
-        private val pfd: android.os.ParcelFileDescriptor,
+        private val channel: FileChannel,
         internal val reader: VolumeReader,
         val fs: VolumeFs,
         /** 是否以可写方式挂载（PFD "rw" + 双向 channel）。只读挂载为 false。 */
@@ -65,9 +65,9 @@ object MountManager {
         override fun close() {
             if (closed) return
             closed = true
-            // 先关 reader（销毁密钥 + 清缓存），再关 PFD。
+            // 先关 reader（销毁密钥 + 清缓存），再关 channel（内部同步关闭持有的 PFD）。
             runCatching { reader.close() }
-            runCatching { pfd.close() }
+            runCatching { channel.close() }
         }
     }
 
@@ -121,52 +121,45 @@ object MountManager {
         check(NativeBridge.isAvailable) { "加密核心库未加载" }
 
         val resolver = context.contentResolver
-        // 只读走 "r"；可写走 "rw"。SAF 要求 URI 已被授予对应权限（写需 FLAG_GRANT_WRITE）。
-        val pfd = resolver.openFileDescriptor(uri, if (writable) "rw" else "r")
-            ?: throw FileNotFoundException("无法打开容器：$uri")
+        // 统一由 SAFChannelOpener 打开并强引用持有 PFD，避免重复打开 PFD 与可写通道泄漏。
+        val channel: FileChannel = if (writable) {
+            SAFChannelOpener.openReadWrite(resolver, uri)
+        } else {
+            SAFChannelOpener.openReadOnly(resolver, uri)
+        }
 
         var reader: VolumeReader? = null
         try {
-            // 只读：FileInputStream.channel（只读 channel，历史路径不变）。
-            // 可写：SAFChannelOpener 从 ContentResolver 直接拿双向 FileChannel，
-            //   不依赖 /proc/self/fd（该路径在真机 SAF 下会 EACCES）。
-            val channel: FileChannel = if (writable) {
-                SAFChannelOpener.openReadWrite(resolver, uri)
-            } else {
-                java.io.FileInputStream(pfd.fileDescriptor).channel
-            }
-
-            // 读指定绝对偏移处的 512B 卷头（VeraCrypt 头是自包含加密块）。
-            fun readHeaderAt(offset: Long): ByteArray {
+            // 读指定绝对偏移处的 512B 卷头（VeraCrypt 头是自包含加密块）；不足 512B 返回 null。
+            fun readHeaderAt(offset: Long): ByteArray? {
                 val h = ByteArray(512)
                 val hb = java.nio.ByteBuffer.wrap(h)
                 var pos = offset
                 while (hb.hasRemaining()) {
                     val n = channel.read(hb, pos)
-                    if (n < 0) break
+                    if (n <= 0) return null
                     pos += n
                 }
                 return h
             }
 
+            val primaryHeader = readHeaderAt(0L)
+                ?: throw SecurityException("容器文件不完整（不足 512 字节）")
+            val hiddenHeader = readHeaderAt(HIDDEN_VOLUME_HEADER_OFFSET)
+
             // keyfile 混入：无 keyfile 时 apply 返回 password 拷贝（等价原路径）。
             // effective 是混合后的有效密码，两次试开共用，最后统一抹除。
             val effective = com.henglie.sealchest.crypto.KeyfileMixer.apply(password, keyfiles)
             val volume = try {
-                // 先试主卷头（偏移 0）。开不了再试隐藏卷头（偏移 TC_HIDDEN_VOLUME_HEADER_OFFSET
-                // = 64KB）——同一密码/PIM/PRF/keyfile 依次试，与桌面 VeraCrypt「一次解锁先主后隐」
-                // 一致。隐藏卷头解出的 cryptoInfo 的 EncryptedAreaStart/VolumeSize 自动指向隐藏
-                // 数据区，VolumeReader / FAT 层无需任何改动即定位到隐藏卷。
-                NativeBridge.openVolume(readHeaderAt(0L), effective, pim, prf)
-                    ?: NativeBridge.openVolume(readHeaderAt(HIDDEN_VOLUME_HEADER_OFFSET), effective, pim, prf)
+                // 先试主卷头（偏移 0），失败再试隐藏卷头（偏移 64KB）。
+                NativeBridge.openVolume(primaryHeader, effective, pim, prf)
+                    ?: hiddenHeader?.let { NativeBridge.openVolume(it, effective, pim, prf) }
             } finally {
                 effective.fill(0)
             } ?: run {
-                // 开卷失败：先探测是不是「已知但不支持」的容器（当前仅 LUKS），给针对性
-                // 提示，避免用户对着 LUKS 容器反复试 VeraCrypt 密码。只探测魔数、绝不解密。
-                val raw0 = readHeaderAt(0L)
-                if (ContainerFormat.isLuks(raw0)) {
-                    val ver = ContainerFormat.luksVersion(raw0)
+                // 开卷失败：先探测是不是「已知但不支持」的容器（当前仅 LUKS），给针对性提示。
+                if (ContainerFormat.isLuks(primaryHeader)) {
+                    val ver = ContainerFormat.luksVersion(primaryHeader)
                     throw UnsupportedContainerException(
                         "检测到 LUKS" + (if (ver > 0) ver.toString() else "") + " 容器，暂不支持解锁"
                     )
@@ -183,7 +176,7 @@ object MountManager {
                 else -> FatFileSystem.mount(reader)
             }
 
-            val mount = Mount(idGen.getAndIncrement(), displayName, pfd, reader, fs, writable)
+            val mount = Mount(idGen.getAndIncrement(), displayName, channel, reader, fs, writable)
             // 成功了才替换 + 关旧挂载。
             current?.close()
             current = mount
@@ -191,15 +184,13 @@ object MountManager {
             com.henglie.sealchest.saf.SafNotify.rootsChanged(context.applicationContext)
             // 通知挂载状态变化回调（替代 SealchestApp 轮询）。
             runCatching { onMountStateChanged?.invoke(true) }
-            // 修 M1：解锁成功后同样抹掉本地口令明文副本（原仅 catch 分支抹，成功路径漏抹→
-            //   原始密码明文常驻内存，与「锁了就看不见」的威胁模型相悖）。effective 已在上方
-            //   finally 抹过；此处抹的是入参 password 本体。
+            // 解锁成功后同样抹掉入参口令明文副本。
             password.fill(0)
             return mount
         } catch (t: Throwable) {
             // 失败：清掉本次半成品，绝不动 current。
             runCatching { reader?.close() }
-            runCatching { pfd.close() }
+            runCatching { channel.close() }
             // 抹掉本地口令副本。
             password.fill(0)
             throw t
@@ -220,6 +211,8 @@ object MountManager {
             runCatching { com.henglie.sealchest.browse.FileExport.clearExportCache(ctx) }
             runCatching { com.henglie.sealchest.browse.cleanMediaTempDir(ctx) }
         }
+        // 上锁同步触发清理 root 暴露目录（若有活跃暴露路径，后台异步安全清除，防止锁卷后明文残留）。
+        runCatching { com.henglie.sealchest.core.SystemMounter.cleanupTrackedOnLock() }
         // 通知系统根消失（从有根变无根），文件管理器里的入口随之消失。
         if (had) context?.applicationContext?.let {
             com.henglie.sealchest.saf.SafNotify.rootsChanged(it)
@@ -258,12 +251,16 @@ object MountManager {
         //      停在 dirty=1，故清脏永不会先于数据落盘（dirty-first 不变式）。
         try {
             val result = block(m.fs)
+            val opSucceeded = when (result) {
+                is Boolean -> result
+                is Long -> result > 0L
+                else -> true
+            }
             runCatching { m.fs.invalidateFsInfo() }
-            // flush① 必须确认 fsync 成功才能清脏：否则数据可能未落盘而 clean 状态先落盘 →
-            //   Windows 不跑 chkdsk 的静默不一致。flushChecked 返回 false（force 抛异常，如
-            //   SAF/FUSE PFD 不支持 fsync）时跳过清脏，卷停在 dirty=1 退化 chkdsk 兜底。
+            // flush① 必须确认 fsync 成功、操作本身成功、且挂载前卷未带旧脏位，才允许清脏；
+            // 否则保留 dirty=1，留给 Windows chkdsk 兜底。
             val flushed = runCatching { m.reader.flushChecked() }.getOrDefault(false)
-            if (flushed) {
+            if (flushed && opSucceeded && !m.fs.wasDirtyAtMount()) {
                 runCatching { m.fs.clearDirtyFlag() }   // 仅 flush① 确认落盘后才清脏
                 runCatching { m.reader.flush() }         // flush②：clean 状态落盘
             }

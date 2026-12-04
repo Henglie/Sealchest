@@ -1,6 +1,8 @@
 package com.henglie.sealchest.fs
 
 import com.henglie.sealchest.fs.NtfsRecordCodec.Attr
+import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.ATTR_ATTRIBUTE_LIST
+import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.ATTR_BITMAP
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.ATTR_END
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.ATTR_INDEX_ALLOCATION
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.ATTR_INDEX_ROOT
@@ -71,27 +73,58 @@ class NtfsIndex(
             parseIndexEntries(body, entriesOff, out, seen)
         }
 
-        // $INDEX_ALLOCATION：非驻留，含若干 INDX 记录（每条 bytesPerIndexRecord）。
+        // $INDEX_ALLOCATION：非驻留，含若干 INDX 记录（须尊重 $BITMAP($I30) 过滤已释放旧块）。
         val alloc = findAttr(attrs, ATTR_INDEX_ALLOCATION, "\$I30")
             ?: attrs.firstOrNull { it.type == ATTR_INDEX_ALLOCATION }
         if (alloc != null && alloc.nonResident) {
+            val indexBmp = readIndexBitmap(attrs)
             val runs = decodeRuns(alloc.recordBuf, alloc.runsOffset)
             val totalSize = alloc.realSize
             var pos = 0L
+            var blockIdx = 0
             val idxSize = boot.indexRecordSize
             while (pos + idxSize <= totalSize) {
+                val curIdx = blockIdx++
+                if (!isIndxBlockAllocated(indexBmp, curIdx)) {
+                    pos += idxSize
+                    continue
+                }
                 val indx = mftMgr.readFromRuns(runs, pos, idxSize)
                 pos += idxSize
-                if (indx == null || indx.size < 4) continue
-                if (indx[0] != 'I'.code.toByte()) continue   // "INDX" 签名；空块跳过
-                codec.applyUsaFixup(indx)
-                // INDX 头 24 字节后是 INDEX_HEADER（偏移 24）。EntriesOffset 相对偏移 24。
+                if (indx == null || !isIndxMagic(indx)) continue
+                if (!codec.applyUsaFixup(indx)) continue
                 val entriesOff = 24 + u32(indx, 24).toInt()
                 parseIndexEntries(indx, entriesOff, out, seen)
             }
         }
         return out
     }
+
+    /** 读取目录 $BITMAP ($I30) 原始位图字节（驻留或非驻留）；缺失返回 null。 */
+    private fun readIndexBitmap(attrs: List<Attr>): ByteArray? {
+        val bmp = findAttr(attrs, ATTR_BITMAP, "\$I30")
+            ?: attrs.firstOrNull { it.type == ATTR_BITMAP }
+            ?: return null
+        return if (!bmp.nonResident) {
+            bmp.residentValue()
+        } else {
+            val len = bmp.realSize.coerceAtMost(1L shl 20).toInt()
+            if (len <= 0) return ByteArray(0)
+            mftMgr.readFromRuns(decodeRuns(bmp.recordBuf, bmp.runsOffset), 0L, len)
+        }
+    }
+
+    /** 检查第 [blockIdx] 个 INDX 块在 $BITMAP ($I30) 中是否已分配（置 1）。 */
+    private fun isIndxBlockAllocated(bitmap: ByteArray?, blockIdx: Int): Boolean {
+        if (bitmap == null) return true
+        val byteIdx = blockIdx ushr 3
+        if (byteIdx < 0 || byteIdx >= bitmap.size) return false
+        return ((bitmap[byteIdx].toInt() ushr (blockIdx and 7)) and 1) != 0
+    }
+
+    private fun isIndxMagic(buf: ByteArray): Boolean =
+        buf.size >= 4 && buf[0] == 'I'.code.toByte() && buf[1] == 'N'.code.toByte() &&
+            buf[2] == 'D'.code.toByte() && buf[3] == 'X'.code.toByte()
 
     /** 解析一段索引项（INDEX_ENTRY 序列），追加到 [out]。[seen] 去重（长名+短名指向同 MFT）。 */
     private fun parseIndexEntries(buf: ByteArray, start: Int, out: ArrayList<FsEntry>, seen: HashSet<Long>) {
@@ -160,16 +193,22 @@ class NtfsIndex(
         val alloc = findAttr(attrs, ATTR_INDEX_ALLOCATION, "\$I30")
             ?: attrs.firstOrNull { it.type == ATTR_INDEX_ALLOCATION }
         if (alloc != null && alloc.nonResident) {
+            val indexBmp = readIndexBitmap(attrs)
             val runs = decodeRuns(alloc.recordBuf, alloc.runsOffset)
             val totalSize = alloc.realSize
             var pos = 0L
+            var blockIdx = 0
             val idxSize = boot.indexRecordSize
             while (pos + idxSize <= totalSize) {
+                val curIdx = blockIdx++
+                if (!isIndxBlockAllocated(indexBmp, curIdx)) {
+                    pos += idxSize
+                    continue
+                }
                 val indx = mftMgr.readFromRuns(runs, pos, idxSize)
                 pos += idxSize
-                if (indx == null || indx.size < 4) continue
-                if (indx[0] != 'I'.code.toByte()) continue
-                codec.applyUsaFixup(indx)
+                if (indx == null || !isIndxMagic(indx)) continue
+                if (!codec.applyUsaFixup(indx)) continue
                 val entriesOff = 24 + u32(indx, 24).toInt()
                 parseDosNames(indx, entriesOff, out)
             }
@@ -220,17 +259,19 @@ class NtfsIndex(
      * >2 层 / 解析异常 → collect 返 null → 保守拒绝。
      * 保守原则：拿不准一律返回 false 不动盘，绝不写坏 B+树。
      */
-    internal fun insertIndexEntry(dirRef: Long, fnContent: ByteArray, mftRef: Long): Boolean {
+    internal fun insertIndexEntry(dirRef: Long, fnContent: ByteArray, mftRef: Long, mftSeq: Long = 1L): Boolean {
         val rec = mftMgr.readMftRecord(dirRef) ?: return false
         val attrs = parseAttrs(rec)
+        if (attrs.any { it.type == ATTR_ATTRIBUTE_LIST }) return false
         val root = findAttr(attrs, ATTR_INDEX_ROOT, "\$I30") ?: return false
         if (root.nonResident) return false
-        val newEntry = buildIndexEntry(fnContent, mftRef, hasSubnode = false, isLast = false)
+        val newEntry = buildIndexEntry(fnContent, mftRef, hasSubnode = false, isLast = false, mftSeq = mftSeq)
 
         val collected = collectAllLeafEntries(rec, attrs) ?: return false
         val all = ArrayList(collected)
         all.add(stripToLeafEntry(newEntry))
-        all.sortWith(Comparator { a, b -> collationCompare(entryFileName(a), entryFileName(b)) })
+        val upcase = mftMgr.upcaseTable
+        all.sortWith(Comparator { a, b -> collationCompare(entryFileName(a), entryFileName(b), upcase) })
         return rebuildDirIndex(dirRef, all)
     }
 
@@ -241,18 +282,22 @@ class NtfsIndex(
     internal fun removeIndexEntry(dirRef: Long, name: String): Boolean {
         val rec = mftMgr.readMftRecord(dirRef) ?: return false
         val attrs = parseAttrs(rec)
+        if (attrs.any { it.type == ATTR_ATTRIBUTE_LIST }) return false
         val root = findAttr(attrs, ATTR_INDEX_ROOT, "\$I30") ?: return false
         if (root.nonResident) return false
         val all = collectAllLeafEntries(rec, attrs) ?: return false
-        // 定位目标项：名匹配（跳过纯 DOS 名，与列目录一致）。
+        val upcase = mftMgr.upcaseTable
+        // 定位目标项：精确匹配优先，回退 $UpCase 大小写不敏感匹配（跳过纯 DOS 名）。
         val target = all.firstOrNull { e ->
             val ns = if (u16(e, 10) >= 0x42) (e[0x10 + 0x41].toInt() and 0xFF) else -1
             ns != NS_DOS && entryFileName(e) == name
+        } ?: all.firstOrNull { e ->
+            val ns = if (u16(e, 10) >= 0x42) (e[0x10 + 0x41].toInt() and 0xFF) else -1
+            ns != NS_DOS && collationCompare(entryFileName(e), name, upcase) == 0
         } ?: return false
         val targetRef = entryMftRef(target)
-        // 剔除同一 mftRef 的所有项（长名 + DOS 短名孪生），避免留孤儿项。
         val kept = all.filter { entryMftRef(it) != targetRef }
-            .sortedWith(Comparator { a, b -> collationCompare(entryFileName(a), entryFileName(b)) })
+            .sortedWith(Comparator { a, b -> collationCompare(entryFileName(a), entryFileName(b), upcase) })
         if (kept.size == all.size) return false   // 没删掉任何项 = 异常
         return rebuildDirIndex(dirRef, kept)
     }
@@ -279,17 +324,24 @@ class NtfsIndex(
             out.add(stripToLeafEntry(rec.copyOfRange(p, p + elen)))
             p += elen
         }
-        // 所有 INDX 叶子。
+        // 所有已分配 INDX 叶子（严格按 $BITMAP($I30) 过滤已释放的旧块，防“复活”已删文件）。
         val alloc = findAttr(attrs, ATTR_INDEX_ALLOCATION, "\$I30")
         if (alloc != null && alloc.nonResident) {
+            val indexBmp = readIndexBitmap(attrs)
             val runs = decodeRuns(alloc.recordBuf, alloc.runsOffset)
             val idxSize = boot.indexRecordSize
             var pos = 0L
+            var blockIdx = 0
             while (pos + idxSize <= alloc.realSize) {
+                val curIdx = blockIdx++
+                if (!isIndxBlockAllocated(indexBmp, curIdx)) {
+                    pos += idxSize
+                    continue
+                }
                 val indx = mftMgr.readFromRuns(runs, pos, idxSize)
                 pos += idxSize
-                if (indx == null || indx.size < 4 || indx[0] != 'I'.code.toByte()) continue
-                codec.applyUsaFixup(indx)
+                if (indx == null || !isIndxMagic(indx)) continue
+                if (!codec.applyUsaFixup(indx)) return null
                 val nh = 0x18
                 val er = u32(indx, nh + 0x00).toInt()
                 val us = u32(indx, nh + 0x04).toInt()
@@ -351,18 +403,26 @@ class NtfsIndex(
         val origRec = mftMgr.readMftRecord(dirRef) ?: return false
         val origAttrs = parseAttrs(origRec)
 
-        // ① 全驻留尝试。
-        val (base, baseOff) = copyBaseDirRecord(origRec) ?: return false
+        if (origAttrs.any { it.type == ATTR_ATTRIBUTE_LIST }) return false
+        // ① 全驻留尝试（保持属性类型严格升序：type<0x90 在前，索引属性居中，type>0xB0 在后）。
+        val skel = copyBaseDirRecord(origRec) ?: return false
+        val base = skel.rec
+        val baseOff = skel.insertOff
+        val tailAttrs = skel.tailAttrs
         val rootContent = buildResidentRootContent(sorted)
         run {
             val rec = base.copyOf()
             val rootId = origIndexRootId(origRec)
             var off = writeIndexRootAttrWith(rec, baseOff, rootId, rootContent)
-            if (off >= 0 && off + 8 <= recordSize) {
+            if (off >= 0 && off + tailAttrs.size + 8 <= recordSize) {
+                if (tailAttrs.isNotEmpty()) {
+                    System.arraycopy(tailAttrs, 0, rec, off, tailAttrs.size)
+                    off += tailAttrs.size
+                }
                 putU32(rec, off, ATTR_END)
                 putU32(rec, 0x18, (off + 8).toLong())
                 putU32(rec, 0x1C, recordSize.toLong())
-                // next-attr-id 保守取原值与已用 id+1 的较大者。
+                putU64(rec, 8, mftMgr.nextLsn())
                 putU16(rec, 0x28, maxOf(u16(origRec, 0x28), rootId + 1) and 0xFFFF)
                 if (mftMgr.writeMftRecord(dirRef, rec)) { freeOldIndexAlloc(origAttrs); return true }
                 return false
@@ -405,10 +465,15 @@ class NtfsIndex(
         if (off < 0) { mftMgr.freeClusters(lcn, allocClusters); return false }
         off = writeIndexBitmapMulti(newRec, off, bmpId, numLeaves)
         if (off < 0) { mftMgr.freeClusters(lcn, allocClusters); return false }
-        if (off + 8 > recordSize) { mftMgr.freeClusters(lcn, allocClusters); return false }
+        if (off + tailAttrs.size + 8 > recordSize) { mftMgr.freeClusters(lcn, allocClusters); return false }
+        if (tailAttrs.isNotEmpty()) {
+            System.arraycopy(tailAttrs, 0, newRec, off, tailAttrs.size)
+            off += tailAttrs.size
+        }
         putU32(newRec, off, ATTR_END)
         putU32(newRec, 0x18, (off + 8).toLong())
         putU32(newRec, 0x1C, recordSize.toLong())
+        putU64(newRec, 8, mftMgr.nextLsn())
         putU16(newRec, 0x28, (bmpId + 1) and 0xFFFF)
 
         // 写各叶子 INDX：块紧密排布（流内字节偏移 i*indexBlockSize），记录头 VCN = i*vcnPerBlock。
@@ -708,21 +773,24 @@ class NtfsIndex(
         return u16(origRec, o + 0x0E)
     }
 
+    private class BaseDirSkeleton(val rec: ByteArray, val insertOff: Int, val tailAttrs: ByteArray)
+
     /**
-     * 复制 [origRec] 的 FILE 头 + 所有非索引属性（跳过 $INDEX_ROOT/$INDEX_ALLOCATION/$BITMAP 带 $I30 名）
-     * 到新记录，返回 (新记录, 下一属性偏移)。失败返 null。用于重建目录索引前的骨架。
+     * 复制 [origRec] 的 FILE 头 + 非 $I30 索引属性，按类型拆成前段（type < 0x90）与尾段（type > 0xB0），
+     * 保证重建插入 0x90/0xA0/0xB0 后所有属性严格按 NTFS 升序排列。若存在非 $I30 的 0x90..0xB0 属性保守返回 null。
      */
-    private fun copyBaseDirRecord(origRec: ByteArray): Pair<ByteArray, Int>? {
+    private fun copyBaseDirRecord(origRec: ByteArray): BaseDirSkeleton? {
         val rec = ByteArray(recordSize)
         rec[0] = 'F'.code.toByte(); rec[1] = 'I'.code.toByte(); rec[2] = 'L'.code.toByte(); rec[3] = 'E'.code.toByte()
-        putU16(rec, 4, u16(origRec, 4)); putU16(rec, 6, u16(origRec, 6))     // USA off/count
-        putU64(rec, 8, u64(origRec, 8))                                       // LSN
-        putU16(rec, 16, u16(origRec, 16)); putU16(rec, 18, u16(origRec, 18))  // 序列号 / 硬链接
+        putU16(rec, 4, u16(origRec, 4)); putU16(rec, 6, u16(origRec, 6))
+        putU64(rec, 8, u64(origRec, 8))
+        putU16(rec, 16, u16(origRec, 16)); putU16(rec, 18, u16(origRec, 18))
         val firstAttrOff = u16(origRec, 20)
         putU16(rec, 20, firstAttrOff)
-        putU16(rec, 22, u16(origRec, 22))                                     // 标志（目录=0x02）
-        putU32(rec, 0x2C, u32(origRec, 0x2C))                                 // 本记录号
+        putU16(rec, 22, u16(origRec, 22))
+        putU32(rec, 0x2C, u32(origRec, 0x2C))
         var off = firstAttrOff
+        val tailBuf = java.io.ByteArrayOutputStream()
         var attrOff = firstAttrOff
         val origUsed = u32(origRec, 0x18).toInt()
         while (attrOff + 8 <= origUsed && attrOff + 8 <= origRec.size) {
@@ -732,20 +800,25 @@ class NtfsIndex(
             if (totalLen <= 0 || attrOff + totalLen > origUsed) break
             val nameLen = origRec[attrOff + 9].toInt() and 0xFF
             val nameOff = u16(origRec, attrOff + 10)
-            val an = if (nameLen > 0) {
+            val an = if (nameLen > 0 && nameOff + nameLen * 2 <= totalLen) {
                 val sb = StringBuilder(nameLen)
                 for (k in 0 until nameLen) sb.append(u16(origRec, attrOff + nameOff + k * 2).toChar())
                 sb.toString()
             } else ""
-            val isIndexAttr = (type == ATTR_INDEX_ROOT || type == ATTR_INDEX_ALLOCATION || type == 0xB0L) && an == "\$I30"
-            if (!isIndexAttr) {
-                if (off + totalLen > recordSize) return null
-                System.arraycopy(origRec, attrOff, rec, off, totalLen)
-                off += totalLen
+            val isI30Attr = (type == ATTR_INDEX_ROOT || type == ATTR_INDEX_ALLOCATION || type == ATTR_BITMAP) && an == "\$I30"
+            if (!isI30Attr) {
+                if (type in ATTR_INDEX_ROOT..ATTR_BITMAP) return null
+                if (type < ATTR_INDEX_ROOT) {
+                    if (off + totalLen > recordSize) return null
+                    System.arraycopy(origRec, attrOff, rec, off, totalLen)
+                    off += totalLen
+                } else {
+                    tailBuf.write(origRec, attrOff, totalLen)
+                }
             }
             attrOff += totalLen
         }
-        return Pair(rec, off)
+        return BaseDirSkeleton(rec, off, tailBuf.toByteArray())
     }
 
     /** 释放 [attrs] 里 $INDEX_ALLOCATION($I30) 的全部簇（重建前回收旧空间）。 */

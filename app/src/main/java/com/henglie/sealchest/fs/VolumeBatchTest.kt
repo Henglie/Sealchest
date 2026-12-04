@@ -177,12 +177,6 @@ object VolumeBatchTest {
      *   够跑全部用例又稳落在外层空闲尾部（外层刚格式化，已用上界≈数据区起点，不会撞写保护）。
      */
     private fun createOneContainer(context: Context, uri: Uri, cfg: Config) {
-        val totalSize = TEST_DATA_SIZE + 2L * HEADER_AREA
-        // 预分配到目标总大小（VolumeCreator 要在末尾写备份头）。
-        SAFChannelOpener.openWriteOnly(context.contentResolver, uri).use { ch ->
-            ch.truncate(totalSize)
-        }
-
         val resolver = context.contentResolver
         if (cfg.hidden) {
             // 外层：FAT 密码卷（HiddenVolumeCreator 只支持 FAT 外层）。

@@ -288,7 +288,7 @@ int sc_volume_rekey_headers(const sc_volume* v,
         (char*) src->master_keydata,        /* 复用旧主密钥（256B）*/
         &ci,
         src->VolumeSize.Value,
-        0,                                  /* hiddenVolumeSize=0（标准卷，文件容器）*/
+        src->hiddenVolume ? src->hiddenVolumeSize : 0,
         src->EncryptedAreaStart.Value,
         src->EncryptedAreaLength.Value,
         src->RequiredProgramVersion,        /* 原样保留，勿写死 */
@@ -316,7 +316,7 @@ int sc_volume_rekey_headers(const sc_volume* v,
             (char*) src->master_keydata,
             &ciBackup,
             src->VolumeSize.Value,
-            0,
+            src->hiddenVolume ? src->hiddenVolumeSize : 0,
             src->EncryptedAreaStart.Value,
             src->EncryptedAreaLength.Value,
             src->RequiredProgramVersion,

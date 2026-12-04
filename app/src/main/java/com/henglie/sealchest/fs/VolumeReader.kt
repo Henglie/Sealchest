@@ -66,15 +66,20 @@ open class VolumeReader(
         volume!!.encryptUnits(unitNo, buf, 1)
     }
 
-    /** 取（并缓存）绝对单元号 [unitNo] 的解密后 512 字节。越过文件尾则补零。 */
+    /** 取（并缓存）绝对单元号 [unitNo] 的解密后 512 字节。短读/EOF 抛 IOException，绝不解密残缺密文。 */
     private fun decryptUnit(unitNo: Long): ByteArray {
         cache[unitNo]?.let { return it }
+        val ch = channel ?: throw java.io.IOException("容器读取通道为空")
         val buf = ByteArray(UNIT)
         val bb = ByteBuffer.wrap(buf)
         var pos = unitNo * UNIT
         while (bb.hasRemaining()) {
-            val n = channel?.read(bb, pos) ?: -1
-            if (n < 0) break          // EOF：剩余保持 0
+            val n = ch.read(bb, pos)
+            if (n <= 0) {
+                throw java.io.IOException(
+                    "读取容器失败或遇到截断 EOF：unitNo=$unitNo, pos=$pos, n=$n, remaining=${bb.remaining()}"
+                )
+            }
             pos += n
         }
         decryptUnitData(unitNo, buf)
@@ -87,8 +92,9 @@ open class VolumeReader(
      * 跨单元自动拼接；越过 [dataSize] 的部分为 0。
      */
     open fun read(logicalOffset: Long, length: Int): ByteArray {
+        require(length >= 0) { "读取长度非法：$length" }
         val out = ByteArray(length)
-        read(logicalOffset, out, 0, length)
+        if (length > 0) read(logicalOffset, out, 0, length)
         return out
     }
 
@@ -97,31 +103,56 @@ open class VolumeReader(
      * 返回实际写入字节数（正常 = [length]）。
      */
     open fun read(logicalOffset: Long, dst: ByteArray, dstOff: Int, length: Int): Int {
+        require(length >= 0 && dstOff >= 0 && dstOff <= dst.size - length) {
+            "读取缓冲参数非法：dstOff=$dstOff length=$length dstSize=${dst.size}"
+        }
+        require(logicalOffset >= 0L) { "读取偏移为负：$logicalOffset" }
+        if (length == 0) return 0
+
+        val limit = dataSize
+        if (limit > 0L && logicalOffset >= limit) {
+            dst.fill(0, dstOff, dstOff + length)
+            return length
+        }
+        val readable = if (limit > 0L) minOf(length.toLong(), limit - logicalOffset).toInt() else length
+
         var written = 0
         var lo = logicalOffset
-        while (written < length) {
+        while (written < readable) {
             val fileOff = encStart + lo
             val unitNo = fileOff / UNIT
             val within = (fileOff - unitNo * UNIT).toInt()
-            val chunk = minOf(UNIT - within, length - written)
+            val chunk = minOf(UNIT - within, readable - written)
             val sec = decryptUnit(unitNo)
             System.arraycopy(sec, within, dst, dstOff + written, chunk)
             written += chunk
             lo += chunk
         }
-        return written
+        if (readable < length) {
+            dst.fill(0, dstOff + readable, dstOff + length)
+        }
+        return length
     }
 
     /**
      * 写卷内 [logicalOffset] 起 [length] 字节（取自 [src] 的 [srcOff]）。
      *
-     * 按 512B 单元 read-modify-write：不整对齐的单元先解密出原明文，覆盖要写的
-     * 部分，再整单元加密写回 channel。缓存里的明文副本同步更新，保证后续读一致。
-     *
-     * 写入后必须 [flush] 才落盘（channel.force）。上层（FAT 写）在一批结构改动
-     * 完成后统一 flush，减少半写状态。仍是崩溃不原子 —— 二期考虑日志/双写头。
+     * 按 512B 单元 read-modify-write：先写副本加密落盘，channel.write 完整成功后才提交到缓存，
+     * 防止写失败造成缓存投毒；严格校验 logicalOffset 落在 [0, dataSize) 内，防止越界覆盖卷头。
      */
     open fun write(logicalOffset: Long, src: ByteArray, srcOff: Int, length: Int) {
+        require(length >= 0 && srcOff >= 0 && srcOff <= src.size - length) {
+            "写入缓冲参数非法：srcOff=$srcOff length=$length srcSize=${src.size}"
+        }
+        if (length == 0) return
+        val limit = dataSize
+        if (logicalOffset < 0L || (limit > 0L && (logicalOffset > limit || length.toLong() > limit - logicalOffset))) {
+            throw java.io.IOException(
+                "写入越界被拦截：logicalOffset=$logicalOffset, length=$length, dataSize=$limit"
+            )
+        }
+        val ch = channel ?: throw java.io.IOException("容器写入通道为空")
+
         var done = 0
         var lo = logicalOffset
         while (done < length) {
@@ -130,25 +161,32 @@ open class VolumeReader(
             val within = (fileOff - unitNo * UNIT).toInt()
             val chunk = minOf(UNIT - within, length - done)
 
-            // 取该单元当前明文（缓存或解密）。整单元覆盖时也要有基底，避免读残留。
-            val plain = decryptUnit(unitNo)
-            System.arraycopy(src, srcOff + done, plain, within, chunk)
+            // 整单元覆盖无需读旧扇区；部分覆盖在副本上改，绝不提前改坏缓存。
+            val updated = if (within == 0 && chunk == UNIT) {
+                ByteArray(UNIT)
+            } else {
+                decryptUnit(unitNo).copyOf()
+            }
+            System.arraycopy(src, srcOff + done, updated, within, chunk)
 
-            // 加密副本写回：不能加密缓存本身（缓存存明文），拷出来加密。
-            val cipher = plain.copyOf()
+            val cipher = updated.copyOf()
             encryptUnitData(unitNo, cipher)
             val bb = ByteBuffer.wrap(cipher)
             var pos = unitNo * UNIT
-            while (bb.hasRemaining()) {
-                val n = channel!!.write(bb, pos)
-                // 短写/写 0 不能静默 break：那会让上层以为整段写成功，实则容器只写了一半
-                // → 加密单元残缺 → 桌面 VC 打不开或 chkdsk 报错。宁可抛，让写操作明确失败回滚。
-                if (n <= 0) throw java.io.IOException(
-                    "写回容器失败：channel.write 返回 $n（pos=$pos, remaining=${bb.remaining()}），设备可能已满或不可写"
-                )
-                pos += n
+            try {
+                while (bb.hasRemaining()) {
+                    val n = ch.write(bb, pos)
+                    if (n <= 0) throw java.io.IOException(
+                        "写回容器失败：channel.write 返回 $n（pos=$pos, remaining=${bb.remaining()}），设备可能已满或不可写"
+                    )
+                    pos += n
+                }
+            } catch (t: Throwable) {
+                // 失败或半写时淘汰该单元缓存，防止后续读到未落盘假数据。
+                cache.remove(unitNo)
+                throw t
             }
-            // 缓存持有的仍是最新明文（plain 已就地更新），无需动。
+            cache[unitNo] = updated
             done += chunk
             lo += chunk
         }

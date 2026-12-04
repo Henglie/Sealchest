@@ -27,6 +27,31 @@ std::string toHex(const uint8_t digest[32]) {
     return s;
 }
 
+// 不可被编译器优化消除的安全清零（仅清 native 栈缓冲，绝不原地覆写 Java 数组）。
+void secureZero(void* ptr, size_t len) {
+    volatile uint8_t* p = static_cast<volatile uint8_t*>(ptr);
+    for (size_t i = 0; i < len; ++i) {
+        p[i] = 0;
+    }
+}
+
+// 将 Java 口令 ByteArray 安全拷贝到 native 栈缓冲（长度上限 128B）。
+// 用 GetByteArrayRegion 避免 GetByteArrayElements 在 ART pin 场景下原地污染调用方数组。
+bool copyPassword(JNIEnv* env, jbyteArray password, uint8_t out[128], jsize* outLen) {
+    if (password == nullptr) return false;
+    const jsize len = env->GetArrayLength(password);
+    if (len < 0 || len > 128) return false;
+    if (len > 0) {
+        env->GetByteArrayRegion(password, 0, len, reinterpret_cast<jbyte*>(out));
+        if (env->ExceptionCheck()) {
+            secureZero(out, static_cast<size_t>(len));
+            return false;
+        }
+    }
+    *outLen = len;
+    return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -66,28 +91,24 @@ Java_com_henglie_sealchest_crypto_NativeBridge_nativeOpenVolume(
     if (header == nullptr || password == nullptr) return 0;
     if (env->GetArrayLength(header) < 512) return 0;
 
-    const jsize pwLen = env->GetArrayLength(password);
-    if (pwLen < 0 || pwLen > 128) return 0;
+    uint8_t pwBuf[128] = {0};
+    jsize pwLen = 0;
+    if (!copyPassword(env, password, pwBuf, &pwLen)) return 0;
 
-    jbyte* hdr = env->GetByteArrayElements(header, nullptr);
-    jbyte* pw  = env->GetByteArrayElements(password, nullptr);
-    if (hdr == nullptr || pw == nullptr) {
-        if (hdr) env->ReleaseByteArrayElements(header, hdr, JNI_ABORT);
-        if (pw)  env->ReleaseByteArrayElements(password, pw, JNI_ABORT);
+    uint8_t hdrBuf[512] = {0};
+    env->GetByteArrayRegion(header, 0, 512, reinterpret_cast<jbyte*>(hdrBuf));
+    if (env->ExceptionCheck()) {
+        secureZero(pwBuf, sizeof(pwBuf));
         return 0;
     }
 
     int err = 0;
     sc_volume* v = sc_volume_open(
-        reinterpret_cast<const uint8_t*>(hdr),
-        reinterpret_cast<const uint8_t*>(pw), static_cast<int>(pwLen),
+        hdrBuf, pwBuf, static_cast<int>(pwLen),
         static_cast<int>(pim), static_cast<int>(prf), &err);
 
-    // 抹掉本地口令副本再释放（JNI_ABORT：不回写、丢弃）。
-    std::memset(pw, 0, static_cast<size_t>(pwLen));
-    env->ReleaseByteArrayElements(password, pw, JNI_ABORT);
-    env->ReleaseByteArrayElements(header, hdr, JNI_ABORT);
-
+    secureZero(pwBuf, sizeof(pwBuf));
+    secureZero(hdrBuf, sizeof(hdrBuf));
     return reinterpret_cast<jlong>(v);
 }
 
@@ -235,29 +256,25 @@ Java_com_henglie_sealchest_crypto_NativeBridge_nativeCreateHeaders(
     if (outPrimary == nullptr || outBackup == nullptr || password == nullptr) return -1;
     if (env->GetArrayLength(outPrimary) < 512 || env->GetArrayLength(outBackup) < 512) return -1;
 
-    jsize plen = env->GetArrayLength(password);
-    jbyte* pbuf = env->GetByteArrayElements(password, nullptr);
-    jbyte* prim = env->GetByteArrayElements(outPrimary, nullptr);
-    jbyte* back = env->GetByteArrayElements(outBackup, nullptr);
-    if (pbuf == nullptr || prim == nullptr || back == nullptr) {
-        if (pbuf) env->ReleaseByteArrayElements(password, pbuf, JNI_ABORT);
-        if (prim) env->ReleaseByteArrayElements(outPrimary, prim, JNI_ABORT);
-        if (back) env->ReleaseByteArrayElements(outBackup, back, JNI_ABORT);
-        return -1;
-    }
+    uint8_t pwBuf[128] = {0};
+    jsize plen = 0;
+    if (!copyPassword(env, password, pwBuf, &plen)) return -1;
 
+    uint8_t prim[512] = {0};
+    uint8_t back[512] = {0};
     int err = sc_volume_create_headers(
-        reinterpret_cast<uint8_t*>(prim), reinterpret_cast<uint8_t*>(back),
+        prim, back,
         static_cast<int>(ea), static_cast<int>(prf), static_cast<int>(pim),
-        reinterpret_cast<const uint8_t*>(pbuf), static_cast<int>(plen),
+        pwBuf, static_cast<int>(plen),
         static_cast<uint64_t>(volumeSize), static_cast<uint64_t>(encStart));
 
-    // 抹除口令 native 副本（JNI_ABORT 不回写 Java 数组，仅清 native 侧）。
-    memset(pbuf, 0, static_cast<size_t>(plen));
-    env->ReleaseByteArrayElements(password, pbuf, JNI_ABORT);
-    // 成功才回写头（0=回写），失败 ABORT 不留半成品。
-    env->ReleaseByteArrayElements(outPrimary, prim, err == 0 ? 0 : JNI_ABORT);
-    env->ReleaseByteArrayElements(outBackup, back, err == 0 ? 0 : JNI_ABORT);
+    secureZero(pwBuf, sizeof(pwBuf));
+    if (err == 0) {
+        env->SetByteArrayRegion(outPrimary, 0, 512, reinterpret_cast<const jbyte*>(prim));
+        env->SetByteArrayRegion(outBackup, 0, 512, reinterpret_cast<const jbyte*>(back));
+    }
+    secureZero(prim, sizeof(prim));
+    secureZero(back, sizeof(back));
     return static_cast<jint>(err);
 }
 
@@ -273,27 +290,25 @@ Java_com_henglie_sealchest_crypto_NativeBridge_nativeExpandHeaders(
     if (handle == 0 || password == nullptr || outPrimary == nullptr || outBackup == nullptr) return -1;
     if (env->GetArrayLength(outPrimary) < 512 || env->GetArrayLength(outBackup) < 512) return -1;
 
-    jsize plen = env->GetArrayLength(password);
-    jbyte* pbuf = env->GetByteArrayElements(password, nullptr);
-    jbyte* prim = env->GetByteArrayElements(outPrimary, nullptr);
-    jbyte* back = env->GetByteArrayElements(outBackup, nullptr);
-    if (pbuf == nullptr || prim == nullptr || back == nullptr) {
-        if (pbuf) env->ReleaseByteArrayElements(password, pbuf, JNI_ABORT);
-        if (prim) env->ReleaseByteArrayElements(outPrimary, prim, JNI_ABORT);
-        if (back) env->ReleaseByteArrayElements(outBackup, back, JNI_ABORT);
-        return -1;
-    }
+    uint8_t pwBuf[128] = {0};
+    jsize plen = 0;
+    if (!copyPassword(env, password, pwBuf, &plen)) return -1;
 
+    uint8_t prim[512] = {0};
+    uint8_t back[512] = {0};
     int err = sc_volume_expand_headers(
         reinterpret_cast<sc_volume*>(handle),
         static_cast<uint64_t>(newVolumeSize),
-        reinterpret_cast<const uint8_t*>(pbuf), static_cast<int>(plen),
-        reinterpret_cast<uint8_t*>(prim), reinterpret_cast<uint8_t*>(back));
+        pwBuf, static_cast<int>(plen),
+        prim, back);
 
-    memset(pbuf, 0, static_cast<size_t>(plen));
-    env->ReleaseByteArrayElements(password, pbuf, JNI_ABORT);
-    env->ReleaseByteArrayElements(outPrimary, prim, err == 0 ? 0 : JNI_ABORT);
-    env->ReleaseByteArrayElements(outBackup, back, err == 0 ? 0 : JNI_ABORT);
+    secureZero(pwBuf, sizeof(pwBuf));
+    if (err == 0) {
+        env->SetByteArrayRegion(outPrimary, 0, 512, reinterpret_cast<const jbyte*>(prim));
+        env->SetByteArrayRegion(outBackup, 0, 512, reinterpret_cast<const jbyte*>(back));
+    }
+    secureZero(prim, sizeof(prim));
+    secureZero(back, sizeof(back));
     return static_cast<jint>(err);
 }
 
@@ -311,27 +326,25 @@ Java_com_henglie_sealchest_crypto_NativeBridge_nativeRekeyHeaders(
     if (handle == 0 || newPassword == nullptr || outPrimary == nullptr || outBackup == nullptr) return -1;
     if (env->GetArrayLength(outPrimary) < 512 || env->GetArrayLength(outBackup) < 512) return -1;
 
-    jsize plen = env->GetArrayLength(newPassword);
-    jbyte* pbuf = env->GetByteArrayElements(newPassword, nullptr);
-    jbyte* prim = env->GetByteArrayElements(outPrimary, nullptr);
-    jbyte* back = env->GetByteArrayElements(outBackup, nullptr);
-    if (pbuf == nullptr || prim == nullptr || back == nullptr) {
-        if (pbuf) env->ReleaseByteArrayElements(newPassword, pbuf, JNI_ABORT);
-        if (prim) env->ReleaseByteArrayElements(outPrimary, prim, JNI_ABORT);
-        if (back) env->ReleaseByteArrayElements(outBackup, back, JNI_ABORT);
-        return -1;
-    }
+    uint8_t pwBuf[128] = {0};
+    jsize plen = 0;
+    if (!copyPassword(env, newPassword, pwBuf, &plen)) return -1;
 
+    uint8_t prim[512] = {0};
+    uint8_t back[512] = {0};
     int err = sc_volume_rekey_headers(
         reinterpret_cast<sc_volume*>(handle),
         static_cast<int>(newPrf), static_cast<int>(newPim),
-        reinterpret_cast<const uint8_t*>(pbuf), static_cast<int>(plen),
-        reinterpret_cast<uint8_t*>(prim), reinterpret_cast<uint8_t*>(back));
+        pwBuf, static_cast<int>(plen),
+        prim, back);
 
-    memset(pbuf, 0, static_cast<size_t>(plen));
-    env->ReleaseByteArrayElements(newPassword, pbuf, JNI_ABORT);
-    env->ReleaseByteArrayElements(outPrimary, prim, err == 0 ? 0 : JNI_ABORT);
-    env->ReleaseByteArrayElements(outBackup, back, err == 0 ? 0 : JNI_ABORT);
+    secureZero(pwBuf, sizeof(pwBuf));
+    if (err == 0) {
+        env->SetByteArrayRegion(outPrimary, 0, 512, reinterpret_cast<const jbyte*>(prim));
+        env->SetByteArrayRegion(outBackup, 0, 512, reinterpret_cast<const jbyte*>(back));
+    }
+    secureZero(prim, sizeof(prim));
+    secureZero(back, sizeof(back));
     return static_cast<jint>(err);
 }
 
@@ -366,28 +379,57 @@ Java_com_henglie_sealchest_crypto_NativeBridge_nativeCreateHiddenHeaders(
     if (outPrimary == nullptr || outBackup == nullptr || password == nullptr) return -1;
     if (env->GetArrayLength(outPrimary) < 512 || env->GetArrayLength(outBackup) < 512) return -1;
 
-    jsize plen = env->GetArrayLength(password);
-    jbyte* pbuf = env->GetByteArrayElements(password, nullptr);
-    jbyte* prim = env->GetByteArrayElements(outPrimary, nullptr);
-    jbyte* back = env->GetByteArrayElements(outBackup, nullptr);
-    if (pbuf == nullptr || prim == nullptr || back == nullptr) {
-        if (pbuf) env->ReleaseByteArrayElements(password, pbuf, JNI_ABORT);
-        if (prim) env->ReleaseByteArrayElements(outPrimary, prim, JNI_ABORT);
-        if (back) env->ReleaseByteArrayElements(outBackup, back, JNI_ABORT);
-        return -1;
-    }
+    uint8_t pwBuf[128] = {0};
+    jsize plen = 0;
+    if (!copyPassword(env, password, pwBuf, &plen)) return -1;
 
+    uint8_t prim[512] = {0};
+    uint8_t back[512] = {0};
     int err = sc_volume_create_hidden_headers(
-        reinterpret_cast<uint8_t*>(prim), reinterpret_cast<uint8_t*>(back),
+        prim, back,
         static_cast<int>(ea), static_cast<int>(prf), static_cast<int>(pim),
-        reinterpret_cast<const uint8_t*>(pbuf), static_cast<int>(plen),
+        pwBuf, static_cast<int>(plen),
         static_cast<uint64_t>(hostSize), static_cast<uint64_t>(hiddenSize));
 
-    memset(pbuf, 0, static_cast<size_t>(plen));
-    env->ReleaseByteArrayElements(password, pbuf, JNI_ABORT);
-    env->ReleaseByteArrayElements(outPrimary, prim, err == 0 ? 0 : JNI_ABORT);
-    env->ReleaseByteArrayElements(outBackup, back, err == 0 ? 0 : JNI_ABORT);
+    secureZero(pwBuf, sizeof(pwBuf));
+    if (err == 0) {
+        env->SetByteArrayRegion(outPrimary, 0, 512, reinterpret_cast<const jbyte*>(prim));
+        env->SetByteArrayRegion(outBackup, 0, 512, reinterpret_cast<const jbyte*>(back));
+    }
+    secureZero(prim, sizeof(prim));
+    secureZero(back, sizeof(back));
     return static_cast<jint>(err);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_henglie_sealchest_crypto_NativeBridge_nativeRandomFillOpen(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint ea) {
+    sc_fill* f = sc_volume_random_fill_open(static_cast<int>(ea));
+    return reinterpret_cast<jlong>(f);
+}
+
+JNIEXPORT void JNICALL
+Java_com_henglie_sealchest_crypto_NativeBridge_nativeRandomFillBlock(
+    JNIEnv* env, jobject /*thiz*/,
+    jlong handle, jbyteArray buf, jlong startUnit, jint nbrUnits) {
+    if (handle == 0 || buf == nullptr || nbrUnits <= 0) return;
+    const jlong need = static_cast<jlong>(nbrUnits) * 512;
+    if (env->GetArrayLength(buf) < need) return;
+
+    jbyte* p = env->GetByteArrayElements(buf, nullptr);
+    if (p == nullptr) return;
+    sc_volume_random_fill_block(
+        reinterpret_cast<sc_fill*>(handle),
+        reinterpret_cast<uint8_t*>(p),
+        static_cast<uint64_t>(startUnit),
+        static_cast<uint32_t>(nbrUnits));
+    env->ReleaseByteArrayElements(buf, p, 0);
+}
+
+JNIEXPORT void JNICALL
+Java_com_henglie_sealchest_crypto_NativeBridge_nativeRandomFillClose(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong handle) {
+    if (handle != 0) sc_volume_random_fill_close(reinterpret_cast<sc_fill*>(handle));
 }
 
 }  // extern "C"

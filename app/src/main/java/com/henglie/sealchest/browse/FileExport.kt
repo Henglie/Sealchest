@@ -32,6 +32,8 @@ object FileExport {
      * 失败（未挂载 / 读空）返回 null。[displayName] 用作缓存文件名（清洗非法字符）。
      */
     fun exportToCache(context: Context, displayName: String, firstCluster: Long, size: Long): File? {
+        val mountId = MountManager.currentMountId()
+        if (mountId == 0L) return null
         val dir = File(context.cacheDir, EXPORT_DIR).apply { mkdirs() }
         val safeName = displayName.replace(Regex("[^\\p{L}\\p{N}._-]"), "_").ifBlank { "file" }
         val out = File(dir, safeName)
@@ -42,20 +44,25 @@ object FileExport {
                 val chunkSize = 64 * 1024
                 while (pos < size) {
                     val want = minOf(chunkSize.toLong(), size - pos).toInt()
-                    val chunk = MountManager.withFs { fs ->
+                    val chunk = MountManager.withMount(mountId) { fs ->
                         fs.readFile(firstCluster, size, pos, want)
-                    } ?: return null   // 未挂载 / 已上锁
-                    if (chunk.isEmpty()) break
+                    } ?: throw java.io.IOException("容器已上锁或切换")
+                    if (chunk.isEmpty()) throw java.io.IOException("导出短读/截断：pos=$pos, size=$size")
                     fos.write(chunk)
                     pos += chunk.size
                 }
                 fos.flush()
-                true
             }
+            // 写完再次校验仍处于同一挂载代际，防止上锁瞬间竞态残留明文。
+            MountManager.currentMountId() == mountId
         } catch (_: Throwable) {
             false
         }
-        return if (ok) out else null
+        if (!ok) {
+            runCatching { out.delete() }
+            return null
+        }
+        return out
     }
 
     /** 生成缓存文件的 FileProvider content URI。 */

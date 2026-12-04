@@ -84,6 +84,14 @@ object PasswordChanger {
             oldEff.fill(0)
         } ?: throw SecurityException("旧口令、PIM、PRF 或 keyfile 不正确，无法改密码")
 
+        val expectedMinSize = volume.encryptedAreaStart + volume.volumeSize + HEADER_GROUP
+        if (!volume.isHidden && (size < expectedMinSize || backupHeaderOffset < volume.encryptedAreaStart + volume.volumeSize)) {
+            volume.close()
+            throw IllegalStateException(
+                "容器文件尾部不完整（文件大小 $size < 期望 $expectedMinSize），已中止改密码以防备份头覆盖数据区"
+            )
+        }
+
         val newHeaders: Pair<ByteArray, ByteArray>
         val newEff = KeyfileMixer.apply(newPassword, newKeyfiles)
         try {
@@ -160,9 +168,11 @@ object PasswordChanger {
         backup: ByteArray,
     ) {
         SAFChannelOpener.openReadWrite(resolver, containerUri).use { ch ->
-            writeAbsolute(ch, 0L, primary, HEADER_EFFECTIVE)
+            // 先写备份头并强落盘，再覆写主头，避免主头更新后崩溃导致主备头分裂。
             writeAbsolute(ch, backupHeaderOffset, backup, HEADER_EFFECTIVE)
-            ch.force(false)
+            ch.force(true)
+            writeAbsolute(ch, 0L, primary, HEADER_EFFECTIVE)
+            ch.force(true)
         }
     }
 
@@ -173,7 +183,7 @@ object PasswordChanger {
         var pos = offset
         while (bb.hasRemaining()) {
             val n = ch.write(bb, pos)
-            if (n < 0) break
+            if (n <= 0) throw java.io.IOException("写卷头到偏移 $pos 失败（channel 返回 $n）")
             pos += n
         }
     }
@@ -188,7 +198,7 @@ object PasswordChanger {
                 var pos = offset
                 while (bb.hasRemaining()) {
                     val n = ch.read(bb, pos)
-                    if (n < 0) break
+                    if (n <= 0) throw java.io.EOFException("读容器偏移 $pos 短读/EOF（remaining=${bb.remaining()}）")
                     pos += n
                 }
                 return buf

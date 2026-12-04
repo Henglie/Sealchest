@@ -66,12 +66,15 @@ class MountForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 密钥只在进程内；进程重建后不能以常驻通知伪装成容器仍然挂载。
-        if (!MountManager.isMounted) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
+        // Android 8+ 通过 startForegroundService 拉起后必须先调 startForeground，
+        // 即使容器已立刻上锁也要先履行前台契约再移除通知并 stopSelf，否则抛 ForegroundServiceDidNotStartInTimeException。
         startForeground(NOTIF_ID, buildNotification())
+        if (!MountManager.isMounted) {
+            androidx.core.app.ServiceCompat.stopForeground(
+                this, androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE
+            )
+            stopSelf()
+        }
         return START_NOT_STICKY
     }
 

@@ -39,17 +39,23 @@ class NtfsMftManager(
 
     private var mftMirrRuns: List<DataRun>? = null
 
+    /** 从 $UpCase（MFT 记录 10）加载的 65536 项大写映射表；加载失败时为 null（回退 Character.toUpperCase）。 */
+    internal var upcaseTable: CharArray? = null
+        private set
+
+    private fun isFileSignature(buf: ByteArray): Boolean =
+        buf.size >= 4 && buf[0] == 'F'.code.toByte() && buf[1] == 'I'.code.toByte() &&
+            buf[2] == 'L'.code.toByte() && buf[3] == 'E'.code.toByte()
+
     // ---- 底层：按逻辑偏移读、USA 修复 ----
 
     /** 读 MFT 第 [recordNo] 条记录（已 USA 修复）。越界返回 null。 */
     internal fun readMftRecord(recordNo: Long): ByteArray? {
-        // $MFT 自身可能非连续，但第一段（含前若干记录）总在 mftLcn。简化：用 $MFT 的
-        // data runs 定位任意记录。先读 $MFT 记录 0 拿它的 runs，再定位目标记录簇。
         val mftData = mftDataRuns ?: return readMftRecordLinear(recordNo)
         val byteOffInMft = recordNo * mftRecordSize
         val buf = readFromRuns(mftData, byteOffInMft, mftRecordSize) ?: return null
+        if (!isFileSignature(buf)) return null
         if (!codec.applyUsaFixup(buf)) return null
-        if (buf.size < 4 || buf[0] != 'F'.code.toByte()) return null
         return buf
     }
 
@@ -57,10 +63,24 @@ class NtfsMftManager(
     private fun readMftRecordLinear(recordNo: Long): ByteArray? {
         val off = boot.mftByteOffset + recordNo * mftRecordSize
         val buf = reader.read(off, mftRecordSize)
-        if (buf.size < 4 || buf[0] != 'F'.code.toByte()) return null
+        if (!isFileSignature(buf)) return null
         if (!codec.applyUsaFixup(buf)) return null
         return buf
     }
+
+    /** 读取指定 MFT 记录当前的有效序列号（0 或未初始化时系统记录用记录号、用户记录用 1）。 */
+    internal fun readRecordSequence(recordNo: Long): Long {
+        val rec = readMftRecord(recordNo)
+        if (rec != null && rec.size >= 18) {
+            val seq = u16(rec, 16).toLong()
+            if (seq != 0L) return seq
+        }
+        return if (recordNo in 1 until 16L) recordNo else 1L
+    }
+
+    /** NTFS 序列号递增（跳过非法值 0）。 */
+    internal fun nextSequenceNumber(seq: Int): Int =
+        ((seq + 1) and 0xFFFF).let { if (it == 0) 1 else it }
 
     /** 从 runs 读 [byteOffset] 起 [length] 字节（跨 run 拼接，稀疏补零）。 */
     internal fun readFromRuns(runs: List<DataRun>, byteOffset: Long, length: Int): ByteArray? {
@@ -101,6 +121,26 @@ class NtfsMftManager(
         if (data.nonResident) {
             mftDataRuns = decodeRuns(data.recordBuf, data.runsOffset)
         }
+        loadUpcaseTable()
+    }
+
+    /** 读取 $UpCase（MFT 记录 10）的 128KB 大写映射表，确保 B+ 树排序与卷上 $UpCase 字节级一致。 */
+    private fun loadUpcaseTable() {
+        val rec10 = readMftRecord(10L) ?: return
+        val data = findAttr(parseAttrs(rec10), ATTR_DATA) ?: return
+        val raw = if (!data.nonResident) {
+            data.residentValue()
+        } else {
+            val need = minOf(data.realSize, 65536L * 2L).toInt()
+            if (need < 65536 * 2) return
+            readFromRuns(decodeRuns(data.recordBuf, data.runsOffset), 0L, need) ?: return
+        }
+        if (raw.size < 65536 * 2) return
+        val table = CharArray(65536)
+        for (i in 0 until 65536) {
+            table[i] = u16(raw, i * 2).toChar()
+        }
+        upcaseTable = table
     }
 
     // ---- MFT 记录写 ----
@@ -165,6 +205,16 @@ class NtfsMftManager(
      * 该位，故每次写操作成功后都须重置。已脏则免写（减少落盘）。
      * 注：flags 在属性内容偏移 0x0A（0x08=MajorVersion/0x09=MinorVersion）。
      */
+    /** 查询 $Volume（MFT 记录 3）当前是否已置 VOLUME_FLAG_DIRTY 位。 */
+    internal fun isVolumeDirty(): Boolean {
+        val rec = readMftRecord(MFT_VOLUME) ?: return false
+        val vi = findAttr(parseAttrs(rec), ATTR_VOLUME_INFO) ?: return false
+        if (vi.nonResident) return false
+        val off = vi.residentValueOffset + 0x0A
+        if (off >= rec.size) return false
+        return ((rec[off].toInt() and 0xFF) and VOLUME_FLAG_DIRTY) != 0
+    }
+
     internal fun markVolumeDirty() {
         val rec = readMftRecord(MFT_VOLUME) ?: return
         val vi = findAttr(parseAttrs(rec), ATTR_VOLUME_INFO) ?: return
@@ -288,7 +338,7 @@ class NtfsMftManager(
         // 先试整体连续（最快、最对齐）。
         val contig = allocContiguousClusters(need)
         if (contig >= 0) return listOf(DataRun(need, contig, sparse = false))
-        // 分段：线性扫空闲簇，累计到 need。每段尽量长（贪心），段间断开即新段。
+        // 分段：线性扫空闲簇，严格凑够 need 即停（绝不越界吞掉盘尾空闲簇），凑齐后统一标记 $Bitmap。
         val segs = ArrayList<DataRun>()
         var segStart = -1L
         var segLen = 0L
@@ -299,16 +349,33 @@ class NtfsMftManager(
             if (!isClusterUsed(c)) {
                 if (segStart < 0) segStart = c
                 segLen++
+                if (got + segLen == need) {
+                    segs.add(DataRun(segLen, segStart, sparse = false))
+                    got += segLen
+                    segStart = -1L
+                    segLen = 0L
+                    break
+                }
             } else {
-                if (segLen > 0) { segs.add(DataRun(segLen, segStart, sparse = false)); got += segLen; segStart = -1; segLen = 0 }
+                if (segLen > 0) {
+                    segs.add(DataRun(segLen, segStart, sparse = false))
+                    got += segLen
+                    segStart = -1L
+                    segLen = 0L
+                }
             }
             c++
         }
-        if (segLen > 0) { segs.add(DataRun(segLen, segStart, sparse = false)); got += segLen }
+        if (segLen > 0 && got < need) {
+            val take = minOf(segLen, need - got)
+            segs.add(DataRun(take, segStart, sparse = false))
+            got += take
+        }
         if (got < need) {
-            // 空间不足：回滚已占位。
-            for (s in segs) for (x in s.lcn until s.lcn + s.length) setClusterBit(x, false)
             throw VolumeFullException()
+        }
+        for (s in segs) {
+            for (x in s.lcn until s.lcn + s.length) setClusterBit(x, true)
         }
         return segs
     }

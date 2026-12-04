@@ -95,6 +95,9 @@ object VolumeCreator {
         // ea / prf 合法性：本层不硬编码算法枚举（那属 native 常量域），交由 native
         // createVolumeHeaders 校验并在非法时返回 null。此处只挡明显越界。
 
+        if (volumeSizeBytes > Long.MAX_VALUE - HEADER_AREA_SIZE * 2) {
+            return Result.failure(IllegalArgumentException("容器尺寸过大导致溢出：$volumeSizeBytes"))
+        }
         val totalSize = volumeSizeBytes + HEADER_AREA_SIZE * 2
         val backupHeaderOffset = totalSize - HEADER_AREA_SIZE   // = volumeSizeBytes + 131072
 
@@ -183,13 +186,31 @@ object VolumeCreator {
             // 不碰 /proc/self/fd，兼容 Android 10+ SELinux 限制。
             channel = SAFChannelOpener.openReadWrite(resolver, containerUri)
 
-            // ---------- 5. 写主头（偏移 0）与备份头（偏移 backupHeaderOffset）----------
-            // 卷头是 native 已加密好的原始字节，直接明文写绝对偏移，不再过 XTS。
-            // 只写前 512B（headers 数组可能更长，多余部分忽略）。
-            writeAbsolute(channel, 0L, primary, HEADER_SIZE)
-            writeAbsolute(channel, backupHeaderOffset, backup, HEADER_SIZE)
-            // 让头先落盘，避免后续开卷时读到旧内容（同一 channel 理论上可见，force 求稳）。
-            runCatching { channel.force(false) }
+            // ---------- 5. 写完整主头组（128KB @0）与备份头组（128KB @backupHeaderOffset）----------
+            // 写满整个 128KB 备份头组自动将文件扩展到精确 totalSize = volumeSizeBytes + 262144，
+            // 同时以随机高熵填充两头组的未使用槽位（[512..131072)），避免 FileChannel.truncate 扩容无效导致文件短缺 130,560B。
+            val totalSize = backupHeaderOffset + HEADER_AREA_SIZE
+            val rng = SecureRandom()
+            val primaryGroup = ByteArray(HEADER_AREA_SIZE.toInt())
+            val backupGroup = ByteArray(HEADER_AREA_SIZE.toInt())
+            try {
+                rng.nextBytes(primaryGroup)
+                rng.nextBytes(backupGroup)
+                System.arraycopy(primary, 0, primaryGroup, 0, HEADER_SIZE)
+                System.arraycopy(backup, 0, backupGroup, 0, HEADER_SIZE)
+                writeAbsolute(channel, 0L, primaryGroup, primaryGroup.size)
+                writeAbsolute(channel, backupHeaderOffset, backupGroup, backupGroup.size)
+            } finally {
+                primaryGroup.fill(0)
+                backupGroup.fill(0)
+            }
+            if (channel.size() > totalSize) {
+                channel.truncate(totalSize)
+            }
+            check(channel.size() == totalSize) {
+                "容器预分配后长度异常：实际 ${channel.size()}，期望 $totalSize"
+            }
+            channel.force(true)
 
             // ---------- 6. 用 eff 开卷，拿 VolumeReader ----------
             // openVolume 读主头 512B 验密码 + 派生密钥。这里用刚写下的 primary（原始字节）。
@@ -231,9 +252,22 @@ object VolumeCreator {
             // FatFormatter.buildEmptyFat 只写引导扇区 + FAT 表首扇区，不写 FAT 表剩余扇区和根目录区。
             // 故在此对 FAT 表两份 + 根目录区显式写零（走 reader.write，经 XTS 加密）。
             // exFAT/NTFS 显式写根目录和元数据，不受影响。
-            if (fsType == 0) {
-                for ((off, len) in FatFormatter.metadataClearRegions(volumeSizeBytes, clusterSize)) {
-                    reader.write(off, ByteArray(len), 0, len)
+            if (fsType == 0 || fsType == 1) {
+                val zeroChunk = ByteArray(64 * 1024)
+                val regions: List<Pair<Long, Long>> = if (fsType == 0) {
+                    FatFormatter.metadataClearRegions(volumeSizeBytes, clusterSize).map { it.first to it.second.toLong() }
+                } else {
+                    ExFatFormatter.metadataClearRegions(volumeSizeBytes, clusterSize)
+                }
+                for ((off, len) in regions) {
+                    var rem = len
+                    var cur = off
+                    while (rem > 0L) {
+                        val step = minOf(rem, zeroChunk.size.toLong()).toInt()
+                        reader.write(cur, zeroChunk, 0, step)
+                        cur += step
+                        rem -= step
+                    }
                 }
             }
 
@@ -277,7 +311,7 @@ object VolumeCreator {
         var pos = offset
         while (bb.hasRemaining()) {
             val n = channel.write(bb, pos)
-            if (n < 0) throw java.io.IOException("写卷头到偏移 $offset 失败（channel 返回 $n）")
+            if (n <= 0) throw java.io.IOException("写卷头到偏移 $offset 失败（channel 返回 $n）")
             pos += n
         }
     }

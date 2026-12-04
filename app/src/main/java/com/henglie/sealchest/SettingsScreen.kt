@@ -764,11 +764,19 @@ private fun SetPanicDialog(onDismiss: () -> Unit, onDone: () -> Unit) {
                     busy = true
                     val v = pin
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            com.henglie.sealchest.core.PanicManager.setPanicPin(context, v)
+                        val saved = withContext(Dispatchers.IO) {
+                            runCatching {
+                                com.henglie.sealchest.core.PanicManager.setPanicPin(context, v)
+                            }.isSuccess
                         }
                         busy = false
-                        onDone()
+                        if (saved) {
+                            onDone()
+                        } else {
+                            android.widget.Toast.makeText(
+                                context, "Panic PIN 保存失败（安全存储不可用）", android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 },
             ) { Text("确定") }
@@ -835,11 +843,16 @@ private fun ClearPanicDialog(onDismiss: () -> Unit, onDone: () -> Unit) {
                         val ok = withContext(Dispatchers.IO) {
                             com.henglie.sealchest.core.PanicManager.verifyPanicPin(context, v)
                         }
-                        busy = false
                         if (ok) {
-                            com.henglie.sealchest.core.PanicManager.clearPanicPin(context)
-                            onDone()
+                            val cleared = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    com.henglie.sealchest.core.PanicManager.clearPanicPin(context)
+                                }.isSuccess
+                            }
+                            busy = false
+                            if (cleared) onDone() else error = "清除 Panic PIN 失败"
                         } else {
+                            busy = false
                             error = "Panic PIN 错误"
                         }
                     }

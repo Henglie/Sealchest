@@ -59,14 +59,32 @@ class SealchestDocumentsProvider : DocumentsProvider() {
     )
 
     private fun encode(ref: DocRef): String =
-        "${ref.path}|${ref.firstCluster}|${ref.size}|${if (ref.isDir) 1 else 0}"
+        "${android.net.Uri.encode(ref.path)}|${ref.firstCluster}|${ref.size}|${if (ref.isDir) 1 else 0}"
 
     private fun decode(docId: String): DocRef {
         // 根 docId 不碰 fs：listRoot 内部自判类型定位根目录，这里的 firstCluster 用不上。
         if (docId == ROOT_DOC_ID) return DocRef("", 0, 0, true)
         val parts = docId.split("|")
         require(parts.size == 4) { "非法 docId: $docId" }
-        return DocRef(parts[0], parts[1].toLong(), parts[2].toLong(), parts[3] == "1")
+        return DocRef(android.net.Uri.decode(parts[0]), parts[1].toLong(), parts[2].toLong(), parts[3] == "1")
+    }
+
+    /** 按实时目录树解析相对路径，获取最新首簇/大小/类型，避免文件覆写或删除后读到过期簇。 */
+    private fun resolveByPath(fs: com.henglie.sealchest.fs.VolumeFs, path: String): com.henglie.sealchest.fs.FsEntry? {
+        if (path.isEmpty()) return null
+        val segments = path.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return null
+        var entries = fs.listRoot()
+        var current: com.henglie.sealchest.fs.FsEntry? = null
+        for ((idx, seg) in segments.withIndex()) {
+            val hit = entries.firstOrNull { it.name == seg } ?: return null
+            current = hit
+            if (idx < segments.lastIndex) {
+                if (!hit.isDirectory) return null
+                entries = fs.listDir(hit.firstCluster)
+            }
+        }
+        return current
     }
 
     // ---------------- roots ----------------
@@ -101,8 +119,10 @@ class SealchestDocumentsProvider : DocumentsProvider() {
             val mount = MountManager.currentMount() ?: throw java.io.FileNotFoundException("未挂载")
             addRow(cursor, ROOT_DOC_ID, mount.displayName, 0, true, 0)
         } else {
+            val live = MountManager.withFs { fs -> resolveByPath(fs, ref.path) }
+                ?: throw java.io.FileNotFoundException("文件不存在或容器已锁定: ${ref.path}")
             val name = ref.path.substringAfterLast('/')
-            addRow(cursor, documentId, name, ref.size, ref.isDir, 0)
+            addRow(cursor, documentId, name, live.size, live.isDirectory, live.lastModified)
         }
         return cursor
     }
@@ -119,7 +139,12 @@ class SealchestDocumentsProvider : DocumentsProvider() {
         // 缓存非线程安全，Provider 又会被系统并发拉起，必须串行化。
         val entries = MountManager.withFs { fs ->
             if (parentDocumentId == ROOT_DOC_ID || parent.path.isEmpty()) fs.listRoot()
-            else fs.listDir(parent.firstCluster)
+            else {
+                val liveDir = resolveByPath(fs, parent.path)
+                    ?: throw java.io.FileNotFoundException("目录不存在: ${parent.path}")
+                if (!liveDir.isDirectory) throw java.io.FileNotFoundException("不是目录: ${parent.path}")
+                fs.listDir(liveDir.firstCluster)
+            }
         } ?: throw java.io.FileNotFoundException("容器未挂载或已锁定")
 
         val parentPath = if (parentDocumentId == ROOT_DOC_ID) "" else parent.path
@@ -141,32 +166,31 @@ class SealchestDocumentsProvider : DocumentsProvider() {
         val ref = decode(documentId)
         if (ref.isDir) throw java.io.FileNotFoundException("目录不能作为文件打开")
 
-        // 抓取当前挂载 id 作基准：后台线程每读一块都校验挂载没被换 / 上锁。
-        // 打开时就没挂载则直接失败。
+        // 抓取当前挂载 id 作基准并实时解析最新首簇与大小，避免文件被覆写/删除后读到过期簇。
         val mountId = MountManager.currentMountId()
         if (mountId == 0L) throw java.io.FileNotFoundException("容器未挂载或已锁定")
+        val liveEntry = MountManager.withMount(mountId) { fs -> resolveByPath(fs, ref.path) }
+            ?: throw java.io.FileNotFoundException("文件不存在或容器已锁定: ${ref.path}")
+        if (liveEntry.isDirectory) throw java.io.FileNotFoundException("目录不能作为文件打开")
+        val liveCluster = liveEntry.firstCluster
+        val liveSize = liveEntry.size
 
         val pipe = ParcelFileDescriptor.createReliablePipe()
         val readSide = pipe[0]
         val writeSide = pipe[1]
 
-        // 后台线程流式解密 + 写入管道，避免大文件阻塞 / OOM。
-        // 每块读取经 MountManager.withMount 进锁 + 校验挂载 id：用户中途上锁 /
-        // 换卷时，withMount 返回 null，循环安全中止（不会 use-after-free，也不会
-        // 把新卷内容混进旧文件流）。
         signal?.setOnCancelListener {
             runCatching { writeSide.closeWithError("Document read cancelled") }
         }
         Thread({
             val os = ParcelFileDescriptor.AutoCloseOutputStream(writeSide)
             try {
-                copyDocumentContent(ref.size, os, { signal?.throwIfCanceled() }) { pos, want ->
+                copyDocumentContent(liveSize, os, { signal?.throwIfCanceled() }) { pos, want ->
                     MountManager.withMount(mountId) { fs ->
-                        fs.readFile(ref.firstCluster, ref.size, pos, want)
+                        fs.readFile(liveCluster, liveSize, pos, want)
                     } ?: throw java.io.IOException("Container locked or replaced")
                 }
             } catch (_: Exception) {
-                // 正常 close 只产生 EOF，接收方可能把短文件当成功。先发可靠管道错误。
                 runCatching { writeSide.closeWithError("Document read failed") }
             } finally {
                 signal?.setOnCancelListener(null)

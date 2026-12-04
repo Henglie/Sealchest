@@ -40,49 +40,82 @@ object PanicManager {
     private const val ARGON_HASH_LEN = 32
     private const val SALT_LEN = 16
 
-    private fun prefs(context: Context) = runCatching {
+    private fun openPrefs(context: Context): android.content.SharedPreferences {
         val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
-        EncryptedSharedPreferences.create(
+        return EncryptedSharedPreferences.create(
             context,
             PREFS_NAME,
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
-    }.getOrNull()
-
-    /** Panic PIN 是否已设置。 */
-    fun isPanicPinSet(context: Context): Boolean =
-        prefs(context)?.getBoolean(KEY_SET, false) ?: false
-
-    /** 设置 Panic PIN。 */
-    fun setPanicPin(context: Context, pin: String) {
-        val salt = ByteArray(SALT_LEN).also { SecureRandom().nextBytes(it) }
-        val hash = argon2id(pin.toByteArray(Charsets.UTF_8), salt)
-        prefs(context)?.edit()
-            ?.putString(KEY_HASH, Base64.encodeToString(hash, Base64.NO_WRAP))
-            ?.putString(KEY_SALT, Base64.encodeToString(salt, Base64.NO_WRAP))
-            ?.putBoolean(KEY_SET, true)
-            ?.apply()
     }
 
-    /** 验证 Panic PIN。 */
+    /** Panic PIN 是否已设置。存储异常时保守返回 false（不阻塞解锁流，由设置页感知失败）。 */
+    fun isPanicPinSet(context: Context): Boolean = runCatching {
+        val p = openPrefs(context)
+        p.getBoolean(KEY_SET, false) &&
+            !p.getString(KEY_HASH, null).isNullOrEmpty() &&
+            !p.getString(KEY_SALT, null).isNullOrEmpty()
+    }.getOrDefault(false)
+
+    /** 设置 Panic PIN：同步 commit 落盘，失败显式抛异常，用完清零明文/盐/哈希缓冲。 */
+    @Synchronized
+    fun setPanicPin(context: Context, pin: String) {
+        require(pin.isNotEmpty()) { "Panic PIN 不能为空" }
+        val pinBytes = pin.toByteArray(Charsets.UTF_8)
+        val salt = ByteArray(SALT_LEN)
+        var hash: ByteArray? = null
+        try {
+            SecureRandom().nextBytes(salt)
+            hash = argon2id(pinBytes, salt)
+            val ok = openPrefs(context).edit()
+                .putString(KEY_HASH, Base64.encodeToString(hash, Base64.NO_WRAP))
+                .putString(KEY_SALT, Base64.encodeToString(salt, Base64.NO_WRAP))
+                .putBoolean(KEY_SET, true)
+                .commit()
+            if (!ok) throw IllegalStateException("Panic PIN 持久化失败")
+        } finally {
+            pinBytes.fill(0)
+            salt.fill(0)
+            hash?.fill(0)
+        }
+    }
+
+    /** 验证 Panic PIN，用完清零口令/盐/哈希缓冲。 */
+    @Synchronized
     fun verifyPanicPin(context: Context, pin: String): Boolean {
-        val p = prefs(context) ?: return false
+        val p = runCatching { openPrefs(context) }.getOrNull() ?: return false
+        if (!p.getBoolean(KEY_SET, false)) return false
         val hashB64 = p.getString(KEY_HASH, null) ?: return false
         val saltB64 = p.getString(KEY_SALT, null) ?: return false
         val storedHash = runCatching { Base64.decode(hashB64, Base64.DEFAULT) }.getOrNull() ?: return false
-        val salt = runCatching { Base64.decode(saltB64, Base64.DEFAULT) }.getOrNull() ?: return false
-        val inputHash = argon2id(pin.toByteArray(Charsets.UTF_8), salt)
-        return MessageDigest.isEqual(inputHash, storedHash)
+        val salt = runCatching { Base64.decode(saltB64, Base64.DEFAULT) }.getOrNull() ?: run {
+            storedHash.fill(0)
+            return false
+        }
+        val pinBytes = pin.toByteArray(Charsets.UTF_8)
+        var inputHash: ByteArray? = null
+        return try {
+            inputHash = argon2id(pinBytes, salt)
+            MessageDigest.isEqual(inputHash, storedHash)
+        } finally {
+            pinBytes.fill(0)
+            salt.fill(0)
+            storedHash.fill(0)
+            inputHash?.fill(0)
+        }
     }
 
-    /** 清除 Panic PIN。 */
+    /** 清除 Panic PIN（同步 commit）。 */
+    @Synchronized
     fun clearPanicPin(context: Context) {
-        prefs(context)?.edit()
-            ?.remove(KEY_HASH)?.remove(KEY_SALT)?.remove(KEY_SET)?.apply()
+        val ok = openPrefs(context).edit()
+            .remove(KEY_HASH).remove(KEY_SALT).remove(KEY_SET)
+            .commit()
+        if (!ok) throw IllegalStateException("清除 Panic PIN 失败")
     }
 
     /**
@@ -124,12 +157,11 @@ object PanicManager {
             sb.append("已清缓存；")
         }
 
-        // 5. 清 PIN 与 Panic PIN（让攻击者无法再探测）。
-        runCatching {
-            PinManager.clearPin(ctx)
-            clearPanicPin(ctx)
-            sb.append("已清 PIN；")
-        }
+        // 5. 分别清 PIN 与 Panic PIN（互相隔离，避免一方异常跳过另一方清理）。
+        var pinCleared = false
+        runCatching { PinManager.clearPin(ctx); pinCleared = true }
+        runCatching { clearPanicPin(ctx); pinCleared = true }
+        if (pinCleared) sb.append("已清 PIN；")
 
         return if (sb.isEmpty()) "无数据可擦除" else sb.toString()
     }

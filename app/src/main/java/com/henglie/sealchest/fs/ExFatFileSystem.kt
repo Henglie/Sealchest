@@ -55,15 +55,15 @@ class ExFatFileSystem private constructor(
     private fun clusterChain(first: Long, noFatChain: Boolean, dataLength: Long): List<Long> {
         if (first < 2) return emptyList()
         val out = ArrayList<Long>()
+        val maxClusters = boot.clusterCount + 2
         if (noFatChain) {
             val n = ((dataLength + bytesPerCluster - 1) / bytesPerCluster).coerceAtLeast(0)
             var c = first
             var i = 0L
-            while (i < n) { out.add(c); c++; i++ }
+            while (i < n && c in 2 until maxClusters) { out.add(c); c++; i++ }
             return out
         }
         var c = first
-        val maxClusters = boot.clusterCount + 2
         var guard = 0L
         while (c in 2 until maxClusters) {
             out.add(c)
@@ -98,8 +98,54 @@ class ExFatFileSystem private constructor(
      * 遍历目录（首簇 [dirFirstCluster]），返回条目。根目录传 [ExFatBoot.rootCluster]。
      * 根目录始终走 FAT 链（NoFatChain 仅用于文件/子目录的流扩展）。
      */
+    /** 解析目录的完整簇链：根目录走 FAT 链；子目录尊重其 0xC0 流扩展的 NoFatChain 与 DataLength。 */
+    private fun resolveDirChain(dirFirstCluster: Long): List<Long> {
+        val first = if (dirFirstCluster < 2) boot.rootCluster else dirFirstCluster
+        if (first == boot.rootCluster) {
+            return clusterChain(boot.rootCluster, noFatChain = false, dataLength = 0)
+        }
+        val hint = chainHint[first] ?: discoverDirHint(boot.rootCluster, first, HashSet())
+        return if (hint != null) {
+            clusterChain(first, hint.noFatChain, hint.dataLength)
+        } else {
+            clusterChain(first, noFatChain = false, dataLength = 0)
+        }
+    }
+
+    /** 从根目录起搜索子目录 [targetFirstCluster] 的 0xC0 元数据并回填 chainHint（带环路保护）。 */
+    private fun discoverDirHint(dirFirstCluster: Long, targetFirstCluster: Long, visited: MutableSet<Long>): ChainHint? {
+        if (!visited.add(dirFirstCluster)) return null
+        val hint = if (dirFirstCluster == boot.rootCluster) null else chainHint[dirFirstCluster]
+        val chain = if (hint != null) clusterChain(dirFirstCluster, hint.noFatChain, hint.dataLength)
+                    else clusterChain(dirFirstCluster, noFatChain = false, dataLength = 0)
+        if (chain.isEmpty()) return null
+        val buf = readChain(chain, -1)
+        var i = 0
+        while (i + ENTRY_SIZE <= buf.size) {
+            val type = buf[i].toInt() and 0xFF
+            if (type == 0x00) break
+            if (type == TYPE_FILE) {
+                val parsed = parseFileEntryGroup(buf, i)
+                if (parsed != null) {
+                    val e = parsed.entry
+                    if (e.isDirectory && e.firstCluster == targetFirstCluster) {
+                        return chainHint[targetFirstCluster]
+                    }
+                    if (e.isDirectory && e.firstCluster >= 2) {
+                        val found = discoverDirHint(e.firstCluster, targetFirstCluster, visited)
+                        if (found != null) return found
+                    }
+                    i += parsed.consumedEntries * ENTRY_SIZE
+                    continue
+                }
+            }
+            i += ENTRY_SIZE
+        }
+        return null
+    }
+
     private fun parseDir(dirFirstCluster: Long): List<FsEntry> {
-        val chain = clusterChain(dirFirstCluster, noFatChain = false, dataLength = 0)
+        val chain = resolveDirChain(dirFirstCluster)
         if (chain.isEmpty()) return emptyList()
         val buf = readChain(chain, -1)
         return parseDirBuf(buf)
@@ -139,7 +185,7 @@ class ExFatFileSystem private constructor(
 
         val attr = u16(buf, base + 4)
         val isDir = (attr and ATTR_DIRECTORY) != 0
-        val mtime = parseTimestamp(buf, base + 8)   // LastModified（0x85 偏移 8）
+        val mtime = parseTimestamp(buf, base + 12)  // LastModified（0x85 偏移 12；偏移 8 为 Create）
 
         // 次项：第一个应是 0xC0 流扩展。
         val streamOff = base + ENTRY_SIZE
@@ -460,9 +506,28 @@ class ExFatFileSystem private constructor(
 
     // ---- upcase / 名字哈希 / 校验和 ----
 
+    private fun isValidExFatName(name: String): Boolean {
+        if (name.isEmpty() || name.length > 255 || name == "." || name == "..") return false
+        for (c in name) {
+            if (c.code < 0x20) return false
+            when (c) {
+                '"', '*', '/', ':', '<', '>', '?', '\\', '|' -> return false
+            }
+        }
+        return true
+    }
+
     private fun upcaseChar(ch: Char): Char {
         val t = upcaseTable
         return if (t != null) t[ch.code] else ch.uppercaseChar()
+    }
+
+    private fun nameEqualsIgnoreCase(a: String, b: String): Boolean {
+        if (a.length != b.length) return false
+        for (i in a.indices) {
+            if (upcaseChar(a[i]) != upcaseChar(b[i])) return false
+        }
+        return true
     }
 
     /** exFAT NameHash：对大写后的名字逐字节（UTF-16LE）滚动哈希（规范 7.4.1）。 */
@@ -541,9 +606,9 @@ class ExFatFileSystem private constructor(
         // --- 0xC0 流扩展项 ---
         val s = ENTRY_SIZE
         buf[s] = TYPE_STREAM_EXT.toByte()
-        // flags：bit0 AllocationPossible（有数据），bit1 NoFatChain（连续分配）。
-        var sflags = if (firstCluster >= 2) 0x01 else 0x00
-        if (noFatChain) sflags = sflags or FLAG_NO_FAT_CHAIN
+        // flags：exFAT 规范 7.6.1 要求 0xC0 的 bit0 AllocationPossible 恒置 1，bit1 仅在连续分配时置 1。
+        var sflags = 0x01
+        if (noFatChain && firstCluster >= 2) sflags = sflags or FLAG_NO_FAT_CHAIN
         buf[s + 1] = sflags.toByte()
         buf[s + 3] = nameLen.toByte()   // NameLength
         putU16(buf, s + 4, nameHash(name))  // NameHash
@@ -573,8 +638,7 @@ class ExFatFileSystem private constructor(
     private class DirCtx(val chain: List<Long>, val buf: ByteArray)
 
     private fun openDir(dirFirstCluster: Long): DirCtx {
-        val first = if (dirFirstCluster < 2) boot.rootCluster else dirFirstCluster
-        val chain = clusterChain(first, noFatChain = false, dataLength = 0)
+        val chain = resolveDirChain(dirFirstCluster)
         val buf = readChain(chain, -1)
         return DirCtx(chain, buf)
     }
@@ -606,21 +670,28 @@ class ExFatFileSystem private constructor(
         return -1
     }
 
-    /** 定位名为 [name] 的项组：返回 (0x85 项字节下标, 组项数)；未找到 null。 */
+    /** 定位名为 [name] 的项组（精确匹配优先，回退 exFAT upcase 大小写不敏感匹配）：返回 (0x85 字节下标, 组项数)。 */
     private fun locateEntry(ctx: DirCtx, name: String): Pair<Int, Int>? {
         val buf = ctx.buf
+        var ciMatch: Pair<Int, Int>? = null
         var i = 0
         while (i + ENTRY_SIZE <= buf.size) {
             val type = buf[i].toInt() and 0xFF
             if (type == 0x00) break
             if (type == TYPE_FILE) {
                 val parsed = parseFileEntryGroup(buf, i)
-                if (parsed != null && parsed.entry.name == name) return Pair(i, parsed.consumedEntries)
-                if (parsed != null) { i += parsed.consumedEntries * ENTRY_SIZE; continue }
+                if (parsed != null) {
+                    if (parsed.entry.name == name) return Pair(i, parsed.consumedEntries)
+                    if (ciMatch == null && nameEqualsIgnoreCase(parsed.entry.name, name)) {
+                        ciMatch = Pair(i, parsed.consumedEntries)
+                    }
+                    i += parsed.consumedEntries * ENTRY_SIZE
+                    continue
+                }
             }
             i += ENTRY_SIZE
         }
-        return null
+        return ciMatch
     }
 
 
@@ -634,19 +705,22 @@ class ExFatFileSystem private constructor(
         val tail = ctx.chain.lastOrNull() ?: return null
         val newC = allocCluster()
         if (newC < 2) return null
+        // 若原目录是 Windows 创建的连续多簇 NoFatChain=1 目录，其原有簇之间在 FAT 表里是 0；
+        // 转为 FAT 链前必须先补全原有相邻簇的 FAT 链接，否则清 NoFatChain 后会永久孤立原第 2..N 簇。
+        for (idx in 0 until ctx.chain.size - 1) {
+            writeFatEntry(ctx.chain[idx], ctx.chain[idx + 1])
+        }
         writeFatEntry(tail, newC)        // 旧尾簇 -> 新簇
         writeFatEntry(newC, EOC)         // 新簇为尾，EOC
         // 新簇清零（0x00 = EndOfDir，free slots）。整簇写 0。
         reader.write(boot.clusterToOffset(newC), ByteArray(bytesPerCluster), 0, bytesPerCluster)
-        val newChain = clusterChain(ctx.chain.first(), noFatChain = false, dataLength = 0)
+        val newChain = ctx.chain + newC
         val newBuf = readChain(newChain, -1)
-        // 子目录扩簇后须更新其 0xC0 流扩展项（在父目录中），否则 NoFatChain=true 与新 FAT 链矛盾
-        // （chkdsk 判错）、DataLength 仍一簇（桌面 VC 只读首簇）、chainHint 漏记新簇（freeChain 簇泄漏）。
         val firstC = ctx.chain.first()
         if (firstC != boot.rootCluster) {
             val newDataLen = newChain.size.toLong() * bytesPerCluster
             chainHint[firstC] = ChainHint(false, newDataLen)   // 同步 chainHint：NoFatChain=false, N 簇
-            fixSubDirStreamExt(boot.rootCluster, firstC, newDataLen)
+            fixSubDirStreamExt(boot.rootCluster, firstC, newDataLen, HashSet())
         }
         return DirCtx(newChain, newBuf)
     }
@@ -654,10 +728,14 @@ class ExFatFileSystem private constructor(
     /**
      * 从 [dirFirstCluster] 起递归查找首簇为 [targetFirstCluster] 的子目录项组，
      * read-modify-write 其 0xC0 流扩展项：清 NoFatChain 位、ValidDataLength/DataLength=[newDataLen]、
-     * 重算 SetChecksum 并逐项落盘。找不到时返回 false（chainHint 已在 expandDir 更新，freeChain 不泄漏）。
+     * 重算 SetChecksum 并逐项落盘。找不到时返回 false。
      */
-    private fun fixSubDirStreamExt(dirFirstCluster: Long, targetFirstCluster: Long, newDataLen: Long): Boolean {
-        val chain = clusterChain(dirFirstCluster, noFatChain = false, dataLength = 0)
+    private fun fixSubDirStreamExt(
+        dirFirstCluster: Long, targetFirstCluster: Long, newDataLen: Long,
+        visited: MutableSet<Long>,
+    ): Boolean {
+        if (!visited.add(dirFirstCluster)) return false
+        val chain = resolveDirChain(dirFirstCluster)
         if (chain.isEmpty()) return false
         val buf = readChain(chain, -1)
         val ctx = DirCtx(chain, buf)
@@ -688,7 +766,7 @@ class ExFatFileSystem private constructor(
                             return true
                         }
                         if (isDir && fc >= 2 && fc != targetFirstCluster && fc != dirFirstCluster) {
-                            if (fixSubDirStreamExt(fc, targetFirstCluster, newDataLen)) return true
+                            if (fixSubDirStreamExt(fc, targetFirstCluster, newDataLen, visited)) return true
                         }
                     }
                 }
@@ -701,7 +779,7 @@ class ExFatFileSystem private constructor(
     }
 
     override fun writeFile(dirFirstCluster: Long, name: String, bytes: ByteArray): Boolean {
-        if (name.isEmpty() || bitmapChain.isEmpty()) return false
+        if (!isValidExFatName(name) || bitmapChain.isEmpty()) return false
         val ctx = openDir(dirFirstCluster)
         if (locateEntry(ctx, name) != null) return false   // 已存在
         // 先分配数据簇（满盘抛 VolumeFullException），再写目录项。
@@ -765,15 +843,11 @@ class ExFatFileSystem private constructor(
         if (bitmapChain.isEmpty()) return false
         val ctx = openDir(dirFirstCluster)
         val (base, count) = locateEntry(ctx, name) ?: return false
-        // 取首簇释放数据。
-        val parsed = parseFileEntryGroup(ctx.buf, base)
-        val firstCluster = parsed?.entry?.firstCluster ?: 0L
-        // 清 InUse 位（type & 0x7F），逐项写回。
-        for (e in 0 until count) {
-            val off = dirLogical(ctx, base + e * ENTRY_SIZE)
-            val t = (reader.read(off, 1)[0].toInt() and 0xFF) and 0x7F
-            reader.write(off, byteArrayOf(t.toByte()), 0, 1)
-        }
+        val parsed = parseFileEntryGroup(ctx.buf, base) ?: return false
+        if (parsed.entry.isDirectory) return false   // 拒绝用 deleteFile 删目录，防止子树泄漏
+        val firstCluster = parsed.entry.firstCluster
+        // 先清目录项 InUse 位再释簇，保证崩溃不留悬空目录项。
+        clearEntrySet(ctx, base, count)
         if (firstCluster >= 2) freeChain(firstCluster)
         return true
     }
@@ -782,7 +856,11 @@ class ExFatFileSystem private constructor(
         // 优化：大小不变时走原地覆盖（不重新分配簇链），与 FAT 层语义对齐。
         //   大小变化则回退到删旧+写新（非崩溃原子，与 FAT 同级）。
         val dir = if (dirFirstCluster < 2) boot.rootCluster else dirFirstCluster
-        val entry = parseDir(dir).firstOrNull { it.name == name && !it.isDirectory } ?: return false
+        val ctx = openDir(dir)
+        val (base, count) = locateEntry(ctx, name) ?: return false
+        val parsed = parseFileEntryGroup(ctx.buf, base) ?: return false
+        val entry = parsed.entry
+        if (entry.isDirectory) return false
         if (entry.size == bytes.size.toLong() && entry.firstCluster >= 2 && bytes.isNotEmpty()) {
             // 大小不变：原地逐簇覆盖数据，不重新分配。noFatChain 判定沿用 chainHint。
             val hint = chainHint[entry.firstCluster]
@@ -804,12 +882,29 @@ class ExFatFileSystem private constructor(
         //   ① 先分配新数据簇（满盘抛 VolumeFullException，此时旧文件完好无损，绝不先删）；
         //   ② 分配成功再删旧（释放旧簇 + 清旧目录项）；③ 写新目录项复用释放出的 slot。
         // 覆写采用先写新内容再删旧的策略，避免满盘时先删导致原文件丢失。
+        // 大小变化：先分配写新数据簇 → 原地更新现有目录项组（无需目录扩容，绝不因目录满丢文件）→ 最后释放旧簇。
+        val oldMeta = readItemMeta(ctx.buf, base)
         val (newFirst, noFat) = allocDataClusters(bytes)
-        if (!deleteFile(dirFirstCluster, name)) {
-            if (newFirst >= 2) freeChain(newFirst)   // 删旧失败则回滚刚分配的新簇
-            return false
+        val entryBytes = ctx.buf.copyOfRange(base, base + count * ENTRY_SIZE)
+        val ts = packTimestamp()
+        putU32(entryBytes, 12, ts)    // LastModified
+        putU32(entryBytes, 16, ts)    // LastAccess
+        val s = ENTRY_SIZE
+        var sflags = 0x01
+        if (noFat && newFirst >= 2) sflags = sflags or FLAG_NO_FAT_CHAIN
+        entryBytes[s + 1] = sflags.toByte()
+        putU64(entryBytes, s + 8, bytes.size.toLong())    // ValidDataLength
+        putU32(entryBytes, s + 20, if (newFirst >= 2) newFirst else 0L)
+        putU64(entryBytes, s + 24, bytes.size.toLong())   // DataLength
+        putU16(entryBytes, 2, setChecksum(entryBytes))
+        for (e in 0 until count) {
+            reader.write(dirLogical(ctx, base + e * ENTRY_SIZE), entryBytes, e * ENTRY_SIZE, ENTRY_SIZE)
         }
-        return writeDirEntry(dirFirstCluster, name, newFirst, bytes.size.toLong(), noFat)
+        if (oldMeta.firstCluster >= 2 && oldMeta.firstCluster != newFirst) {
+            chainHint[oldMeta.firstCluster] = ChainHint(oldMeta.noFatChain, oldMeta.dataLength)
+            freeChain(oldMeta.firstCluster)
+        }
+        return true
     }
 
     // ==== exFAT 目录操作 ====
@@ -860,16 +955,18 @@ class ExFatFileSystem private constructor(
      */
     override fun rename(dirFirstCluster: Long, oldName: String, newName: String): Boolean {
         if (bitmapChain.isEmpty()) return false
-        if (newName.isEmpty() || newName.length > 255 || oldName == newName) return false
+        if (!isValidExFatName(newName)) return false
+        if (oldName == newName) return true
         val ctx = openDir(dirFirstCluster)
-        if (locateEntry(ctx, newName) != null) return false      // 新名已存在
-        val (base, count) = locateEntry(ctx, oldName) ?: return false
+        val (base, _) = locateEntry(ctx, oldName) ?: return false
+        val actualOldName = parseFileEntryGroup(ctx.buf, base)?.entry?.name ?: oldName
+        val sameIgnoreCase = nameEqualsIgnoreCase(actualOldName, newName)
+        if (!sameIgnoreCase && locateEntry(ctx, newName) != null) return false      // 新名已存在
         val m = readItemMeta(ctx.buf, base)
         val entrySet = buildEntrySet(newName, m.isDir, m.firstCluster, m.dataLength, m.noFatChain)
         if (!writeEntrySet(dirFirstCluster, entrySet)) return false   // 目录满且扩不了：旧项未动
-        // 重新 openDir 取旧项最新逻辑位（写新组可能已 expandDir，旧簇不变故 base 仍有效，但保险重定位）。
         val ctx2 = openDir(dirFirstCluster)
-        val loc = locateEntry(ctx2, oldName) ?: return true      // 理论必存在；防御
+        val loc = locateEntry(ctx2, actualOldName) ?: return true
         clearEntrySet(ctx2, loc.first, loc.second)
         return true
     }
@@ -882,7 +979,7 @@ class ExFatFileSystem private constructor(
      * 返回新目录首簇；失败返回 0。
      */
     override fun mkdir(dirFirstCluster: Long, name: String): Long {
-        if (name.isEmpty() || name.length > 255 || bitmapChain.isEmpty()) return 0L
+        if (!isValidExFatName(name) || bitmapChain.isEmpty()) return 0L
         val ctx = openDir(dirFirstCluster)
         if (locateEntry(ctx, name) != null) return 0L            // 同名已存在
         val newC = allocCluster()                                // 内部已置位图
@@ -905,6 +1002,18 @@ class ExFatFileSystem private constructor(
      * 读源组全字段 → dstDir 建同名组（复用首簇/DataLength/isDir/noFatChain）→ 删 srcDir 源组。先建后拆。
      * 同目录（含 <2 归一到 rootCluster）视为无操作直接 true：避免两份独立 ctx 快照互相覆盖。
      */
+    /** 检查 [targetCluster] 是否位于目录 [dirCluster] 子树中（含自身），防移动成环。 */
+    private fun containsSubDir(dirCluster: Long, targetCluster: Long, visited: MutableSet<Long>): Boolean {
+        if (dirCluster == targetCluster) return true
+        if (dirCluster < 2 || !visited.add(dirCluster)) return false
+        for (e in parseDir(dirCluster)) {
+            if (e.isDirectory && e.firstCluster >= 2) {
+                if (containsSubDir(e.firstCluster, targetCluster, visited)) return true
+            }
+        }
+        return false
+    }
+
     override fun move(srcDirFirstCluster: Long, name: String, dstDirFirstCluster: Long): Boolean {
         if (bitmapChain.isEmpty()) return false
         val src = if (srcDirFirstCluster < 2) boot.rootCluster else srcDirFirstCluster
@@ -912,13 +1021,15 @@ class ExFatFileSystem private constructor(
         if (src == dst) return true                              // 同目录无操作
         val srcCtx = openDir(src)
         val (base, _) = locateEntry(srcCtx, name) ?: return false
+        val actualName = parseFileEntryGroup(srcCtx.buf, base)?.entry?.name ?: name
         val m = readItemMeta(srcCtx.buf, base)
+        if (m.isDir && m.firstCluster >= 2 && containsSubDir(m.firstCluster, dst, HashSet())) return false
         val dstCtx = openDir(dst)
-        if (locateEntry(dstCtx, name) != null) return false      // 目标已存在同名
-        val entrySet = buildEntrySet(name, m.isDir, m.firstCluster, m.dataLength, m.noFatChain)
+        if (locateEntry(dstCtx, actualName) != null) return false      // 目标已存在同名
+        val entrySet = buildEntrySet(actualName, m.isDir, m.firstCluster, m.dataLength, m.noFatChain)
         if (!writeEntrySet(dst, entrySet)) return false          // 目标满且扩不了：源未动
         val srcCtx2 = openDir(src)                               // 重定位源（dst 若是 src 已排除）
-        val loc = locateEntry(srcCtx2, name) ?: return true
+        val loc = locateEntry(srcCtx2, actualName) ?: return true
         clearEntrySet(srcCtx2, loc.first, loc.second)
         return true
     }
@@ -961,13 +1072,12 @@ class ExFatFileSystem private constructor(
                 if (!ok) return false                            // 子项删失败即中止，不硬删父
             }
         }
+        // 先清父目录项 InUse 位再释放目录簇链，保证崩溃不留指向已释放簇的活目录项。
+        clearEntrySet(ctx, base, count)
         if (m.firstCluster >= 2) {
             chainHint[m.firstCluster] = ChainHint(m.noFatChain, m.dataLength)  // 防漏释放
             freeChain(m.firstCluster)
         }
-        // 递归清空后 ctx 快照已过期（子项 clearEntrySet 改了本目录簇），但清的是父目录里
-        //   本条目 base/count（本条目组不随子项增删移动，base 仍有效），无需重定位。
-        clearEntrySet(ctx, base, count)
         return true
     }
 

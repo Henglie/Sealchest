@@ -183,24 +183,33 @@ fun BrowserScreen(onExit: () -> Unit) {
         val target = exportTarget
         exportTarget = null
         if (uri != null && target != null) {
+            val mountId = MountManager.currentMountId()
             scope.launch {
                 val ok = withContext(Dispatchers.IO) {
-                    runCatching {
-                        context.contentResolver.openOutputStream(uri)?.use { os ->
+                    val result = runCatching {
+                        if (mountId == 0L) throw java.io.IOException("容器未挂载")
+                        val os = context.contentResolver.openOutputStream(uri)
+                            ?: throw java.io.IOException("无法打开导出目标文件")
+                        os.use { out ->
                             var pos = 0L
                             while (pos < target.size) {
                                 val want = minOf(64 * 1024L, target.size - pos).toInt()
-                                val chunk = MountManager.withFs { fs ->
+                                val chunk = MountManager.withMount(mountId) { fs ->
                                     fs.readFile(target.firstCluster, target.size, pos, want)
-                                } ?: break
-                                if (chunk.isEmpty()) break
-                                os.write(chunk)
+                                } ?: throw java.io.IOException("容器已上锁或切换")
+                                if (chunk.isEmpty()) throw java.io.IOException("导出短读/截断：pos=$pos, size=${target.size}")
+                                out.write(chunk)
                                 pos += chunk.size
                             }
-                            os.flush()
+                            out.flush()
+                            if (pos != target.size) throw java.io.IOException("导出长度不完整：$pos/${target.size}")
                         }
                         true
-                    }.getOrDefault(false)
+                    }
+                    if (result.isFailure) {
+                        runCatching { android.provider.DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                    }
+                    result.getOrDefault(false)
                 }
                 Toast.makeText(
                     context,
@@ -212,16 +221,16 @@ fun BrowserScreen(onExit: () -> Unit) {
         }
     }
 
-    // 导入文件到容器：从手机选文件 → 读入 → writeFile 写进当前目录。
+    // 导入文件到容器：从手机选文件 → 限额读入（防大文件 OOM）→ writeFile 写进当前目录。
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val name = queryDisplayName(context, uri) ?: uri.lastPathSegment ?: "imported"
+                val name = sanitizeImportName(queryDisplayName(context, uri) ?: uri.lastPathSegment)
                 val outcome = withContext(Dispatchers.IO) {
                     runCatching {
-                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        val bytes = readUriBytesBounded(context, uri)
                             ?: return@runCatching false
                         MountManager.withWritableFs { fs ->
                             fs.writeFile(dirCluster, name, bytes)
@@ -239,7 +248,7 @@ fun BrowserScreen(onExit: () -> Unit) {
         }
     }
 
-    // 覆写：选手机文件 → 读入 → overwriteFile。
+    // 覆写：选手机文件 → 限额读入（防大文件 OOM）→ overwriteFile。
     val overwriteLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -249,7 +258,7 @@ fun BrowserScreen(onExit: () -> Unit) {
             scope.launch {
                 val outcome = withContext(Dispatchers.IO) {
                     runCatching {
-                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        val bytes = readUriBytesBounded(context, uri)
                             ?: return@runCatching false
                         MountManager.withWritableFs { fs ->
                             fs.overwriteFile(dirCluster, target.name, bytes)
@@ -490,9 +499,11 @@ fun BrowserScreen(onExit: () -> Unit) {
                     deleteConfirm = null
                     scope.launch {
                         val ok = withContext(Dispatchers.IO) {
-                            MountManager.withWritableFs { fs ->
-                                fs.deleteFile(dirCluster, e.name)
-                            } ?: false
+                            runCatching {
+                                MountManager.withWritableFs { fs ->
+                                    fs.deleteFile(dirCluster, e.name)
+                                } ?: false
+                            }.getOrDefault(false)
                         }
                         if (ok) {
                             refreshToken++
@@ -859,8 +870,49 @@ private fun guessMime(name: String): String {
 private fun formatSize(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)
-    bytes < 1024 * 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024.0)
-    else -> "%.2f GB".format(bytes / 1024.0 / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024.0)
+    else -> "%.2f GB".format(bytes / 1024.0 / 1024.0 / 1024.0)
+}
+
+/** 清洗导入文件名：去掉路径分隔符/冒号/非法字符，避免 SAF lastPathSegment（如 primary:dir/a.txt）破坏目录项。 */
+private fun sanitizeImportName(raw: String?): String {
+    val base = raw.orEmpty()
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .substringAfterLast(':')
+        .replace(Regex("[\\u0000-\\u001F\"*/:<>?\\\\|]"), "_")
+        .trim()
+        .take(255)
+    return if (base.isEmpty() || base == "." || base == "..") "imported" else base
+}
+
+/** 限额读取 SAF 文档字节，防止选入超大文件直接触发 JVM OOM。 */
+private fun readUriBytesBounded(context: android.content.Context, uri: android.net.Uri): ByteArray? {
+    val maxBytes = minOf(64L * 1024 * 1024, (Runtime.getRuntime().maxMemory() / 4L).coerceAtLeast(16L * 1024 * 1024))
+    val declaredSize = context.contentResolver.query(
+        uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null
+    )?.use { c ->
+        if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+    } ?: -1L
+    if (declaredSize > maxBytes) {
+        throw java.io.IOException("文件过大（超出单次导入内存上限 ${maxBytes / (1024 * 1024)} MB）")
+    }
+    val input = context.contentResolver.openInputStream(uri) ?: return null
+    return input.use { stream ->
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = stream.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw java.io.IOException("文件过大（超出单次导入内存上限 ${maxBytes / (1024 * 1024)} MB）")
+            }
+            out.write(buf, 0, n)
+        }
+        out.toByteArray()
+    }
 }
 
 private fun queryDisplayName(context: android.content.Context, uri: android.net.Uri): String? {

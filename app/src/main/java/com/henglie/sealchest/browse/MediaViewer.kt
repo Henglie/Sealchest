@@ -315,24 +315,34 @@ private fun calcInSampleSize(w: Int, h: Int, reqW: Int, reqH: Int): Int {
  * 明文落盘 —— 见 [MediaViewer] 类头安全红线。调用方负责用完删除。
  */
 private fun writeMediaTemp(context: Context, entry: FsEntry): File {
+    val mountId = MountManager.currentMountId()
+    if (mountId == 0L) throw IllegalStateException("卷未挂载")
     val dir = File(context.cacheDir, "encrypted_media_tmp").apply { mkdirs() }
     val safe = entry.name.replace(Regex("[^\\p{L}\\p{N}._-]"), "_").ifBlank { "media" }
     val tmp = File.createTempFile(safe + "_", ".tmp", dir)
-    FileOutputStream(tmp).use { fos ->
-        var pos = 0L
-        val chunkSize = 64 * 1024
-        while (pos < entry.size) {
-            val want = minOf(chunkSize.toLong(), entry.size - pos).toInt()
-            val chunk = MountManager.withFs { fs ->
-                fs.readFile(entry.firstCluster, entry.size, pos, want)
-            } ?: throw IllegalStateException("卷未挂载")
-            if (chunk.isEmpty()) break
-            fos.write(chunk)
-            pos += chunk.size
+    try {
+        FileOutputStream(tmp).use { fos ->
+            var pos = 0L
+            val chunkSize = 64 * 1024
+            while (pos < entry.size) {
+                val want = minOf(chunkSize.toLong(), entry.size - pos).toInt()
+                val chunk = MountManager.withMount(mountId) { fs ->
+                    fs.readFile(entry.firstCluster, entry.size, pos, want)
+                } ?: throw IllegalStateException("卷已上锁或切换")
+                if (chunk.isEmpty()) throw java.io.IOException("读取媒体文件截断：pos=$pos, size=${entry.size}")
+                fos.write(chunk)
+                pos += chunk.size
+            }
+            fos.flush()
         }
-        fos.flush()
+        if (MountManager.currentMountId() != mountId) {
+            throw IllegalStateException("卷已上锁或切换")
+        }
+        return tmp
+    } catch (t: Throwable) {
+        runCatching { tmp.delete() }
+        throw t
     }
-    return tmp
 }
 
 /** 清空媒体临时目录里的明文文件。关闭查看器 / 上锁兜底时调用。

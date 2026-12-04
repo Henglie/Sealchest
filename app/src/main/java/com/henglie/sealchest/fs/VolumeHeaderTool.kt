@@ -81,8 +81,8 @@ object VolumeHeaderTool {
         val backupGroupOffset = size - HEADER_GROUP
         val backupGroup = readRaw(resolver, containerUri, backupGroupOffset, HEADER_GROUP)
 
-        // ① 验证备份头能开卷（否则备份也坏 / 密码错，拒绝写）。
-        verifyOpens(backupGroup.copyOf(HEADER_EFFECTIVE), password, pim, prf, keyfiles)
+        // ① 验证备份头能开卷且容器尾部对齐完整（防止在短容器上错位恢复）。
+        verifyOpens(backupGroup.copyOf(HEADER_EFFECTIVE), password, pim, prf, keyfiles, minHostSize = size)
 
         // ② 兜底：先把当前主头组存出去。
         rescueCurrentPrimary(resolver, containerUri, rescueDestUri, autoRescueFile)
@@ -125,13 +125,23 @@ object VolumeHeaderTool {
     /** 用密码+keyfile 派生并试开 [header512]；开不开就抛，绝不返回让调用方误写。 */
     private fun verifyOpens(
         header512: ByteArray, password: ByteArray, pim: Int, prf: Int, keyfiles: List<ByteArray>,
+        minHostSize: Long = -1L,
     ) {
         check(NativeBridge.isAvailable) { "加密核心库未加载" }
         val eff = KeyfileMixer.apply(password, keyfiles)
         try {
             val v = NativeBridge.openVolume(header512, eff, pim, prf)
                 ?: throw SecurityException("源卷头无法用此密码 / keyfile 打开（备份头也已损坏，或密码 / PIM / PRF 错）")
-            v.close()
+            try {
+                if (minHostSize >= 0L && !v.isHidden) {
+                    val expected = v.encryptedAreaStart + v.volumeSize + HEADER_GROUP
+                    require(minHostSize >= expected) {
+                        "容器文件尾部不完整（大小 $minHostSize < 期望 $expected），备份头位置异常，已中止恢复"
+                    }
+                }
+            } finally {
+                v.close()
+            }
         } finally {
             eff.fill(0)
         }
@@ -158,7 +168,7 @@ object VolumeHeaderTool {
                 var pos = offset
                 while (bb.hasRemaining()) {
                     val n = ch.read(bb, pos)
-                    if (n < 0) break
+                    if (n <= 0) throw java.io.EOFException("读容器偏移 $pos 短读/EOF（remaining=${bb.remaining()}）")
                     pos += n
                 }
                 return buf
@@ -176,10 +186,10 @@ object VolumeHeaderTool {
             var pos = offset
             while (bb.hasRemaining()) {
                 val n = ch.write(bb, pos)
-                if (n < 0) break
+                if (n <= 0) throw java.io.IOException("写卷头到偏移 $pos 失败（channel 返回 $n）")
                 pos += n
             }
-            ch.force(false)
+            ch.force(true)
         }
     }
 

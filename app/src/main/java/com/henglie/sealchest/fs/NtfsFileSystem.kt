@@ -27,6 +27,9 @@ class NtfsFileSystem private constructor(
     override var volumeLabel: String = ""
         private set
 
+    /** 挂载前卷是否已带脏位；挂载前已脏时不得在写事务后代为清脏。 */
+    private var dirtyAtMount: Boolean = false
+
     private val bytesPerCluster = boot.bytesPerCluster
     private val mftRecordSize = boot.fileRecordSize
 
@@ -41,6 +44,7 @@ class NtfsFileSystem private constructor(
             val boot = NtfsBoot.parse(reader.read(0, 512))
             val fs = NtfsFileSystem(reader, boot)
             fs.mftMgr.bootstrapMft()
+            fs.dirtyAtMount = fs.mftMgr.isVolumeDirty()
             fs.volumeLabel = fs.dataOps.readVolumeLabel()
             return fs
         }
@@ -74,24 +78,19 @@ class NtfsFileSystem private constructor(
     }
 
     override fun overwriteFile(dirFirstCluster: Long, name: String, bytes: ByteArray): Boolean {
+        if (!dataOps.isValidName(name)) return false
         val dir = if (dirFirstCluster < 16) NtfsRecordCodec.MFT_ROOT_DIR else dirFirstCluster
+        val existing = index.listDirEntries(dir).firstOrNull { dataOps.nameMatches(it.name, name) }
+        if (existing != null && existing.isDirectory) return false
         mftMgr.markVolumeDirty()
-        // 崩溃/写失败安全：不用「先删后写」（近满容器写新失败会连旧数据一并丢）。
-        // 改为「先以临时名写新 → 成功后删旧 → 改名回目标名」。任一步失败旧文件始终完好。
-        // 临时名 = ".sctmp~"+纳秒戳，再补 '0' 到不短于目标名（≤255）。这样末步 rename 是
-        // tmp→name 的「收缩」（delta≤0），rewriteFileNameAttr 必然放得下、不涉新簇分配 →
-        // 末步不会因空间失败。tmp 与 name 等长，故 name 能放下则 tmp 写入也能放下。
         var tmp = ".sctmp~" + java.lang.Long.toHexString(System.nanoTime())
         while (tmp.length < name.length && tmp.length < 255) tmp += "0"
         if (tmp.length > 255) tmp = tmp.substring(0, 255)
         if (!dataOps.ntfsWriteFile(dir, tmp, bytes)) return false
-        val existed = dataOps.listDirEntriesWithRef(dir).any { it.second == name }
-        if (existed && !dataOps.ntfsDeleteFile(dir, name)) {
-            // 删旧失败：回滚临时文件，旧文件保持原样。
+        if (existing != null && !dataOps.ntfsDeleteFile(dir, existing.name)) {
             dataOps.ntfsDeleteFile(dir, tmp)
             return false
         }
-        // 改名回目标名。失败时数据仍存于 tmp 名下（未丢），仅对外名不对。
         return dataOps.ntfsRename(dir, tmp, name)
     }
 
@@ -109,7 +108,11 @@ class NtfsFileSystem private constructor(
      * 由 [MountManager.withWritableFs] 在 block 正常返回后、flush 之前调 → 卸载后 Windows
      * 看到 clean 卷免 chkdsk。block 抛异常则不调，卷停在 dirty=1，Windows 照常 chkdsk 补一致性。
      */
-    override fun clearDirtyFlag() { mftMgr.clearVolumeDirty() }
+    override fun wasDirtyAtMount(): Boolean = dirtyAtMount
+
+    override fun clearDirtyFlag() {
+        if (!dirtyAtMount) mftMgr.clearVolumeDirty()
+    }
 
     // ---- 目录操作 ----
 

@@ -37,6 +37,28 @@ object ExFatFormatter {
     private const val TYPE_LABEL = 0x83
 
     /**
+     * 计算 exFAT 元数据区（FAT 表）待清零区间，供 [VolumeCreator] 分块写零，避免大卷整张 FAT 一次性分配 OOM。
+     */
+    fun metadataClearRegions(volumeSizeBytes: Long, clusterSizeOverride: Int = 0): List<Pair<Long, Long>> {
+        require(volumeSizeBytes % SECTOR == 0L) { "数据区须 512 对齐：$volumeSizeBytes" }
+        val volumeLengthSec = volumeSizeBytes / SECTOR
+        require(volumeLengthSec >= 128) { "exFAT 数据区过小：$volumeLengthSec 扇区（须至少 64KB）" }
+        val bytesPerCluster = if (clusterSizeOverride > 0) {
+            require(clusterSizeOverride % SECTOR == 0) { "簇大小须 512 倍数：$clusterSizeOverride" }
+            clusterSizeOverride
+        } else when {
+            volumeSizeBytes < 256L * 1024 * 1024 -> 4096
+            volumeSizeBytes < 32L * 1024 * 1024 * 1024 -> 32768
+            else -> 131072
+        }
+        val sectorsPerCluster = bytesPerCluster / SECTOR
+        val maxClusters = (volumeLengthSec - FAT_OFFSET_SEC) / sectorsPerCluster
+        val fatBytes = (maxClusters + 2) * 4
+        val fatLengthSec = ((fatBytes + SECTOR - 1) / SECTOR)
+        return listOf((FAT_OFFSET_SEC.toLong() * SECTOR) to (fatLengthSec * SECTOR))
+    }
+
+    /**
      * 为 [volumeSizeBytes] 大小数据区生成空 exFAT 镜像。
      *
      * @param volumeSizeBytes 数据区字节数（不含卷头组），512 对齐。
@@ -110,8 +132,9 @@ object ExFatFormatter {
         sectors.add(0L to bootRegion)                          // 主引导区 扇区 0..11
         sectors.add((12L * SECTOR) to bootRegion.copyOf())     // 备份引导区 扇区 12..23
 
-        // ================= FAT =================
-        val fat = ByteArray(fatLengthSec * SECTOR)
+        // ================= FAT（仅分配非零前缀扇区，其余由 metadataClearRegions 分块清零，避免大卷 OOM）=================
+        val fatPrefixBytes = ((((lastUsedCluster + 1L) * 4L) + SECTOR - 1) / SECTOR).toInt() * SECTOR
+        val fat = ByteArray(minOf(fatPrefixBytes, fatLengthSec * SECTOR))
         putU32(fat, 0, 0xFFFFFFF8L)   // FAT[0] 媒体描述符
         putU32(fat, 4, 0xFFFFFFFFL)   // FAT[1]
         writeChain(fat, bitmapFirstCluster, bitmapClusters)

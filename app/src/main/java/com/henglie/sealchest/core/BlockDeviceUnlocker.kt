@@ -81,39 +81,53 @@ object BlockDeviceUnlocker {
     ): BlockMount {
         check(NativeBridge.isAvailable) { "加密核心库未加载" }
         check(RootManager.isGranted()) { "块设备解锁需 root 授权" }
-        require(devicePath.startsWith("/dev/block/")) { "仅允许 /dev/block/ 下设备节点：$devicePath" }
+        val canonicalPath = try {
+            File(devicePath).canonicalPath
+        } catch (t: Throwable) {
+            password.fill(0)
+            throw IllegalArgumentException("块设备路径非法：$devicePath", t)
+        }
+        if (!canonicalPath.startsWith("/dev/block/") || devicePath.contains("..")) {
+            password.fill(0)
+            throw IllegalArgumentException("仅允许 /dev/block/ 下设备节点：$devicePath")
+        }
 
-        // 用 root 打开块设备节点。只读走 "r"，可写走 "rw"。
-        // 非 root 进程无权 open /dev/block/*，需 root 授权后进程才具备。
-        val raf = RandomAccessFile(devicePath, if (writable) "rw" else "r")
+        val raf = try {
+            RandomAccessFile(canonicalPath, if (writable) "rw" else "r")
+        } catch (t: Throwable) {
+            password.fill(0)
+            throw t
+        }
         val channel = raf.channel
+        var reader: VolumeReader? = null
 
         try {
-            // 读卷头（512B 自包含加密块）。
-            fun readHeaderAt(offset: Long): ByteArray {
+            fun readHeaderAt(offset: Long): ByteArray? {
                 val h = ByteArray(512)
                 val hb = java.nio.ByteBuffer.wrap(h)
                 var pos = offset
                 while (hb.hasRemaining()) {
                     val n = channel.read(hb, pos)
-                    if (n < 0) break
+                    if (n <= 0) return null
                     pos += n
                 }
                 return h
             }
 
+            val primaryHeader = readHeaderAt(0L)
+                ?: throw SecurityException("块设备不足 512 字节或不可读")
+            val hiddenHeader = readHeaderAt(HIDDEN_VOLUME_HEADER_OFFSET)
+
             val effective = KeyfileMixer.apply(password, keyfiles)
             val volume = try {
-                // 先主头（偏移 0），再隐藏头（64KB），与 MountManager 一致。
-                NativeBridge.openVolume(readHeaderAt(0L), effective, pim, prf)
-                    ?: NativeBridge.openVolume(readHeaderAt(HIDDEN_VOLUME_HEADER_OFFSET), effective, pim, prf)
+                NativeBridge.openVolume(primaryHeader, effective, pim, prf)
+                    ?: hiddenHeader?.let { NativeBridge.openVolume(it, effective, pim, prf) }
             } finally {
                 effective.fill(0)
             } ?: throw SecurityException("密码、PIM、PRF 或 keyfile 不正确（块设备）")
 
-            val reader = VolumeReader(channel, volume)
+            reader = VolumeReader(channel, volume)
 
-            // FS 分发（与 MountManager 一致，NTFS 同样受实验开关控制）。
             val boot0 = reader.read(0, 512)
             val fs: VolumeFs = when {
                 NtfsBoot.isNtfs(boot0) -> NtfsFileSystem.mount(reader)
@@ -121,12 +135,14 @@ object BlockDeviceUnlocker {
                 else -> FatFileSystem.mount(reader)
             }
 
-            return BlockMount(devicePath, reader, fs, writable, raf)
+            return BlockMount(canonicalPath, reader, fs, writable, raf)
         } catch (t: Throwable) {
-            // 失败清理，绝不留半成品。
+            runCatching { reader?.close() }
             runCatching { raf.close() }
-            password.fill(0)
             throw t
+        } finally {
+            // 无论成功还是失败，均立刻抹除入参明文口令。
+            password.fill(0)
         }
     }
 }

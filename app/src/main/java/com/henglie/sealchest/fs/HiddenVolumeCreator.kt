@@ -72,9 +72,15 @@ object HiddenVolumeCreator {
         require(NativeBridge.isAvailable) { "加密核心库未加载" }
 
         val hostSize = fileSize(resolver, containerUri)
-        require(hostSize > 4 * HIDDEN_HEADER_OFFSET) { "外层容器过小，容不下隐藏卷" }
-        require(hiddenVolumeBytes in 1 until (hostSize - 4 * HIDDEN_HEADER_OFFSET + 1)) {
-            "隐藏卷尺寸非法：$hiddenVolumeBytes（外层 $hostSize）"
+        require(hostSize > 4 * HIDDEN_HEADER_OFFSET && hostSize % 512L == 0L) {
+            "外层容器过小或未 512 字节对齐，容不下隐藏卷：$hostSize"
+        }
+        require(hiddenVolumeBytes % 512L == 0L && hiddenVolumeBytes in 1 until (hostSize - 4 * HIDDEN_HEADER_OFFSET + 1)) {
+            "隐藏卷尺寸非法（须 512 对齐且在可用范围内）：$hiddenVolumeBytes（外层 $hostSize）"
+        }
+        val reservedSize = if (hiddenVolumeBytes < 2L * 1024 * 1024) 4096L else HEADER_GROUP
+        require(hiddenVolumeBytes - reservedSize >= 256L * 1024) {
+            "隐藏卷有效数据区过小（须 ≥ 256KB 以容纳 FAT）：${hiddenVolumeBytes - reservedSize}"
         }
 
         // 隐藏卷数据区在容器内的绝对起始（Format.c:131）。
@@ -86,10 +92,14 @@ object HiddenVolumeCreator {
         // ---------- 写保护核心：解锁外层卷，读 FAT 算已用上界 ----------
         // 外层卷用外层口令解锁（可能是主卷头 offset 0）。只读读 FAT，不写。
         val outerEff = KeyfileMixer.apply(outerPassword, outerKeyfiles)
-        val (outerEncStart, outerUsedUpperAbs) = try {
+        val (outerEncStart, outerVolSize, outerUsedUpperAbs) = try {
             openOuterAndMeasure(resolver, containerUri, outerEff, outerPim, outerPrf)
         } finally {
             outerEff.fill(0)
+        }
+        // 校验外层容器完整包含 128KB 备份头组，防止在尾部截断的旧容器上写隐藏备份头覆盖外层数据区。
+        require(outerEncStart + outerVolSize + HEADER_GROUP <= hostSize) {
+            "外层容器尾部不完整（文件大小 $hostSize < 期望 ${outerEncStart + outerVolSize + HEADER_GROUP}），已中止以防覆写数据区"
         }
         // 外层已用数据区的容器绝对上界 = 外层 encStart + 外层卷内逻辑上界。
         // 隐藏卷数据区起点必须 ≥ 此值，否则会覆盖外层已有文件 → 拒绝。
@@ -139,7 +149,7 @@ object HiddenVolumeCreator {
         outerEff: ByteArray,
         outerPim: Int,
         outerPrf: Int,
-    ): Pair<Long, Long> {
+    ): Triple<Long, Long, Long> {
         val pfd = resolver.openFileDescriptor(containerUri, "r")
             ?: throw FileNotFoundException("无法打开容器：$containerUri")
         pfd.use {
@@ -150,7 +160,7 @@ object HiddenVolumeCreator {
             var pos = 0L
             while (hb.hasRemaining()) {
                 val n = channel.read(hb, pos)
-                if (n < 0) break
+                if (n <= 0) throw java.io.EOFException("读取外层主卷头短读/EOF（pos=$pos, remaining=${hb.remaining()}）")
                 pos += n
             }
             val volume = NativeBridge.openVolume(header, outerEff, outerPim, outerPrf)
@@ -169,11 +179,12 @@ object HiddenVolumeCreator {
                 }
                 val fs = FatFileSystem.mount(VolumeReader(channel, volume))
                 val encStart = volume.encryptedAreaStart
+                val volSize = volume.volumeSize
                 // FatFileSystem 返回的是卷内逻辑偏移（0 = 外层数据区首字节）。
                 // 换算容器绝对偏移 = 外层 encStart + 逻辑上界。
                 val usedUpperLogical = fs.usedDataAreaUpperBound()
                 val usedUpperAbs = encStart + usedUpperLogical
-                return encStart to usedUpperAbs
+                return Triple(encStart, volSize, usedUpperAbs)
             } finally {
                 volume.close()
             }
@@ -201,9 +212,10 @@ object HiddenVolumeCreator {
             channel = SAFChannelOpener.openReadWrite(resolver, containerUri)
 
             // 隐藏主头 → offset 64KB；隐藏备份头 → hostSize-64KB。
-            writeAbsolute(channel, HIDDEN_HEADER_OFFSET, primary, HEADER_SIZE)
             writeAbsolute(channel, hostSize - HIDDEN_HEADER_OFFSET, backup, HEADER_SIZE)
-            runCatching { channel.force(false) }
+            channel.force(true)
+            writeAbsolute(channel, HIDDEN_HEADER_OFFSET, primary, HEADER_SIZE)
+            channel.force(true)
 
             // 开隐藏卷：读隐藏主头 512B，用隐藏口令派生密钥。
             val hiddenEff = KeyfileMixer.apply(hiddenPassword, hiddenKeyfiles)
@@ -217,12 +229,17 @@ object HiddenVolumeCreator {
             reader = VolumeReader(channel, volume)
             // 隐藏卷数据区大小 = volume.volumeSize（native 头里已是扣掉保留区的 dataAreaSize）。
             val hiddenDataSize = volume.volumeSize
-            // FAT 元数据区清零（与 VolumeCreator 同）。buildEmptyFat 稀疏——只写引导扇区 + 首
-            //   FAT 扇区，FAT 表剩余 + 根目录区靠「背景全零」。但隐藏卷用独立密钥 XTS 加密，
-            //   容器残留字节经隐藏密钥解密是乱码 → 根目录区非零 → FAT 层读到乱码目录 → 全操作失败。
-            //   故写结构前须显式对元数据区写零（经隐藏密钥 XTS 加密落盘）。
+            // 分块清零 FAT 元数据区，避免大隐藏卷单次分配整张 FAT 导致 OOM。
+            val zeroChunk = ByteArray(64 * 1024)
             for ((off, len) in FatFormatter.metadataClearRegions(hiddenDataSize)) {
-                reader.write(off, ByteArray(len), 0, len)
+                var rem = len
+                var cur = off
+                while (rem > 0) {
+                    val step = minOf(rem, zeroChunk.size)
+                    reader.write(cur, zeroChunk, 0, step)
+                    cur += step
+                    rem -= step
+                }
             }
             val img = FatFormatter.buildEmptyFat(hiddenDataSize)
             for ((logicalOffset, bytes) in img.sectors) {
@@ -246,7 +263,7 @@ object HiddenVolumeCreator {
         var pos = offset
         while (bb.hasRemaining()) {
             val n = channel.write(bb, pos)
-            if (n < 0) throw java.io.IOException("写隐藏卷头到偏移 $offset 失败（channel 返回 $n）")
+            if (n <= 0) throw java.io.IOException("写隐藏卷头到偏移 $offset 失败（channel 返回 $n）")
             pos += n
         }
     }

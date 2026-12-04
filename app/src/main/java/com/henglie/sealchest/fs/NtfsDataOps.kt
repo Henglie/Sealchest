@@ -2,6 +2,7 @@ package com.henglie.sealchest.fs
 
 import com.henglie.sealchest.fs.NtfsRecordCodec.Attr
 import com.henglie.sealchest.fs.NtfsRecordCodec.DataRun
+import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.ATTR_ATTRIBUTE_LIST
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.ATTR_DATA
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.ATTR_END
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.ATTR_FILE_NAME
@@ -15,6 +16,7 @@ import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.MFT_VOLUME
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.align8
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.align8Long
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.buildFileNameForIndex
+import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.collationCompare
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.planFileNames
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.decodeRuns
 import com.henglie.sealchest.fs.NtfsRecordCodec.Companion.encodeMultiRun
@@ -47,27 +49,83 @@ class NtfsDataOps(
     private val recordSize = boot.fileRecordSize
     private val clusterSize = boot.bytesPerCluster
 
+    internal fun isValidName(name: String): Boolean {
+        if (name.isEmpty() || name.length > 255 || name == "." || name == "..") return false
+        for (c in name) {
+            if (c.code < 0x20) return false
+            when (c) {
+                '"', '*', '/', ':', '<', '>', '?', '\\', '|' -> return false
+            }
+        }
+        return true
+    }
+
+    internal fun nameMatches(a: String, b: String): Boolean =
+        collationCompare(a, b, mftMgr.upcaseTable) == 0
+
+    private fun findDirEntryRef(dirRef: Long, name: String): Pair<Long, String>? {
+        val entries = listDirEntriesWithRef(dirRef)
+        return entries.firstOrNull { it.second == name }
+            ?: entries.firstOrNull { nameMatches(it.second, name) }
+    }
+
+    private fun hasAttributeList(attrs: List<Attr>): Boolean =
+        attrs.any { it.type == ATTR_ATTRIBUTE_LIST }
+
+    private fun readExistingFnTimestamps(rec: ByteArray): LongArray? {
+        for (a in parseAttrs(rec)) {
+            if (a.type == ATTR_FILE_NAME && a.name.isEmpty() && !a.nonResident) {
+                val v = a.residentValue()
+                if (v.size >= 0x28) {
+                    return longArrayOf(u64(v, 0x08), u64(v, 0x10), u64(v, 0x18), u64(v, 0x20))
+                }
+            }
+        }
+        return null
+    }
+
     // ================= 文件读 =================
 
     /** 读 MFT 记录 [recordNo] 的 $DATA（无名默认流）。 */
     internal fun readData(recordNo: Long, start: Long, length: Int): ByteArray {
+        if (length <= 0 || start < 0L) return ByteArray(0)
         val rec = mftMgr.readMftRecord(recordNo) ?: return ByteArray(0)
         val attrs = parseAttrs(rec)
+        if (hasAttributeList(attrs)) {
+            throw UnsupportedOperationException("暂不支持读取含 \$ATTRIBUTE_LIST 扩展属性的 NTFS 文件")
+        }
         val data = findAttr(attrs, ATTR_DATA) ?: return ByteArray(0)
+        // 拒绝 NTFS 压缩(0x0001) 与 EFS 加密(0x4000) 流，避免把原始压缩/密文字节当明文返回。
+        if ((data.flags and 0x0001) != 0 || (data.flags and 0x4000) != 0) {
+            throw UnsupportedOperationException("暂不支持读取 NTFS 压缩或 EFS 加密文件")
+        }
         if (!data.nonResident) {
             // 驻留：直接切。
             val v = data.residentValue()
-            val from = start.toInt().coerceIn(0, v.size)
+            if (start >= v.size.toLong()) return ByteArray(0)
+            val from = start.toInt()
             val to = minOf(from + length, v.size)
             if (to <= from) return ByteArray(0)
             return v.copyOfRange(from, to)
         }
         val runs = decodeRuns(data.recordBuf, data.runsOffset)
         val realSize = data.realSize
-        val end = minOf(start + length, realSize)
+        if (start >= realSize) return ByteArray(0)
+        val end = minOf(start + length.toLong(), realSize)
         val want = (end - start).toInt()
         if (want <= 0) return ByteArray(0)
-        return mftMgr.readFromRuns(runs, start, want) ?: ByteArray(0)
+        val initSize = data.initializedSize.coerceIn(0L, realSize)
+        if (start >= initSize) {
+            // 超过 initializedSize 的有效区间按 NTFS 规范必须返回零，不得暴露未初始化磁盘残留。
+            return ByteArray(want)
+        }
+        val initEnd = minOf(end, initSize)
+        val initWant = (initEnd - start).toInt()
+        val loaded = mftMgr.readFromRuns(runs, start, initWant) ?: return ByteArray(0)
+        if (initWant == want) return loaded
+        val out = ByteArray(want)
+        System.arraycopy(loaded, 0, out, 0, minOf(loaded.size, initWant))
+        return out
     }
 
     /** 读 $DATA 真实大小（驻留取内容长，非驻留取 realSize；无 $DATA 返回 0）。 */
@@ -92,45 +150,49 @@ class NtfsDataOps(
      * 拒绝场景：名已存在 / MFT 满 / 簇不足 / 父目录索引放不下（需 B+树分裂）/ 名过长。
      */
     internal fun ntfsWriteFile(dirRef: Long, name: String, bytes: ByteArray): Boolean {
-        if (name.isEmpty() || name.length > 255) return false
-        // 名已存在则拒绝（覆写走 overwrite）。
-        if (index.listDirEntries(dirRef).any { it.name.equals(name, ignoreCase = false) }) return false
+        if (!isValidName(name)) return false
+        // 大小写不敏感判重（遵循 NTFS Win32 语义与 $UpCase），避免产生重复索引键。
+        if (index.listDirEntries(dirRef).any { nameMatches(it.name, name) }) return false
 
         // 规划 1~2 个 $FILE_NAME（合法 8.3 → 单项 ns=3；非 8.3 → 长名 ns=1 + DOS 短名 ns=2）。
         val existingShortNames = index.listDosShortNamesWithRef(dirRef).map { it.first }.toSet()
         val plan = planFileNames(name, existingShortNames)
 
-        // 分配新 MFT 记录号。
+        // 分配新 MFT 记录号并保留该槽位原递增序列号（避免复用记录时重置为 1）。
         val newRef = mftMgr.allocMftRecord()
         if (newRef < 0) return false
+        val newSeq = mftMgr.readRecordSequence(newRef)
+        val parentSeq = mftMgr.readRecordSequence(dirRef)
 
-        // 决定 $DATA 驻留 / 非驻留：能塞进记录剩余空间就驻留，否则连续分配簇。
-        // 记录布局预算：头(56) + $STD_INFO(约72) + 1~2×$FILE_NAME + $DATA头 + $END(8)。
+        // 决定 $DATA 驻留 / 非驻留：能塞进记录剩余空间就驻留，否则分配簇。
         val totalFnAttrLen = plan.sumOf { align8(0x18 + 0x42 + it.first.length * 2) }
-        val stdAttrLen = align8(0x18 + 0x48)                 // $STANDARD_INFORMATION 常规 0x48 内容
+        val stdAttrLen = align8(0x18 + 0x48)
         val headerAndFixed = 0x38 + 8 /*USA*/ + stdAttrLen + totalFnAttrLen + 8 /*$END*/
         val residentDataMax = recordSize - headerAndFixed - 0x18 /*$DATA 头*/ - 8
         val resident = bytes.size <= residentDataMax && residentDataMax > 0
 
         var dataLcn = -1L
         var dataClusters = 0L
-        var multiRuns: List<DataRun>? = null   // 多段路径
+        var multiRuns: List<DataRun>? = null
         if (!resident && bytes.isNotEmpty()) {
             dataClusters = (bytes.size + clusterSize - 1).toLong() / clusterSize
-            // 先试连续（dataLcn），失败走多段（multiRuns）。allocMultipleClusters 空间不足抛异常。
             dataLcn = mftMgr.allocContiguousClusters(dataClusters)
             if (dataLcn < 0) {
-                multiRuns = mftMgr.allocMultipleClusters(dataClusters)   // 抛 VolumeFullException 或返回段
-                dataLcn = -1L   // 走多段路径
+                try {
+                    multiRuns = mftMgr.allocMultipleClusters(dataClusters)
+                } catch (t: Throwable) {
+                    mftMgr.freeMftRecord(newRef)
+                    throw t
+                }
+                dataLcn = -1L
             }
         }
 
-        // 构建 FILE 记录明文（未打 USA，writeMftRecord 内部打）。多段走 buildFileRecordMulti。
         val allocSize = allocForIndex(resident, bytes.size.toLong(), dataClusters)
         val rec = if (multiRuns != null) {
-            buildFileRecordMulti(newRef, dirRef, plan, bytes, multiRuns, bytes.size.toLong())
+            buildFileRecordMulti(newRef, newSeq, dirRef, parentSeq, plan, multiRuns, bytes.size.toLong())
         } else {
-            buildFileRecord(newRef, dirRef, plan, bytes, resident, dataLcn, dataClusters)
+            buildFileRecord(newRef, newSeq, dirRef, parentSeq, plan, bytes, resident, dataLcn, dataClusters)
         }
         if (rec == null) {
             if (dataLcn >= 0) mftMgr.freeClusters(dataLcn, dataClusters)
@@ -139,39 +201,49 @@ class NtfsDataOps(
             return false
         }
 
-        // 先把索引项插进父目录（1~2 项，可能因放不下而拒绝——此时回滚，不留孤儿记录）。
-        val inserted = ArrayList<String>()
-        var allInserted = true
-        for ((nm, ns) in plan) {
-            val fnEntry = buildFileNameForIndex(newRef, dirRef, nm, bytes.size.toLong(), allocSize, false, ns)
-            if (!index.insertIndexEntry(dirRef, fnEntry, newRef)) {
-                allInserted = false
-                break
+        // ① 崩溃安全顺序：先写非驻留数据簇，再写 FILE 记录，最后插入父目录索引。
+        //    任一步崩溃都不会出现「目录中可见但数据簇未落盘」的垃圾文件。
+        if (!resident && bytes.isNotEmpty()) {
+            try {
+                if (multiRuns != null) writeMultiClustersData(multiRuns, bytes)
+                else writeClustersData(dataLcn, bytes)
+            } catch (t: Throwable) {
+                if (dataLcn >= 0) mftMgr.freeClusters(dataLcn, dataClusters)
+                if (multiRuns != null) mftMgr.freeMultiClusters(multiRuns)
+                mftMgr.freeMftRecord(newRef)
+                throw t
             }
-            inserted.add(nm)
         }
-        if (!allInserted) {
-            // 回滚已插入的索引项（removeIndexEntry 按 mftRef 删全部孪生项）。
-            for (nm in inserted) index.removeIndexEntry(dirRef, nm)
+
+        // ② 落 FILE 记录。
+        if (!mftMgr.writeMftRecord(newRef, rec)) {
             if (dataLcn >= 0) mftMgr.freeClusters(dataLcn, dataClusters)
             if (multiRuns != null) mftMgr.freeMultiClusters(multiRuns)
             mftMgr.freeMftRecord(newRef)
             return false
         }
 
-        // 索引插入成功后再落 FILE 记录（顺序：先索引可回滚，记录落盘即生效）。
-        if (!mftMgr.writeMftRecord(newRef, rec)) {
-            // 记录写失败：尽力回滚索引 + 资源。
+        // ③ 插入父目录索引项（1~2 项），失败则回滚索引、清除 IN_USE 并归还资源。
+        val inserted = ArrayList<String>()
+        var allInserted = true
+        for ((nm, ns) in plan) {
+            val fnEntry = buildFileNameForIndex(newRef, dirRef, nm, bytes.size.toLong(), allocSize, false, ns, parentSeq)
+            if (!index.insertIndexEntry(dirRef, fnEntry, newRef, newSeq)) {
+                allInserted = false
+                break
+            }
+            inserted.add(nm)
+        }
+        if (!allInserted) {
             for (nm in inserted) index.removeIndexEntry(dirRef, nm)
+            val bad = rec.copyOf()
+            putU16(bad, 0x16, u16(rec, 0x16) and FLAG_IN_USE.inv())
+            putU16(bad, 16, mftMgr.nextSequenceNumber(u16(rec, 16)))
+            mftMgr.writeMftRecord(newRef, bad)
             if (dataLcn >= 0) mftMgr.freeClusters(dataLcn, dataClusters)
             if (multiRuns != null) mftMgr.freeMultiClusters(multiRuns)
             mftMgr.freeMftRecord(newRef)
             return false
-        }
-        // 写非驻留数据。多段走 writeMultiClustersData。
-        if (!resident && bytes.isNotEmpty()) {
-            if (multiRuns != null) writeMultiClustersData(multiRuns, bytes)
-            else writeClustersData(dataLcn, bytes)
         }
         return true
     }
@@ -181,58 +253,11 @@ class NtfsDataOps(
 
     /**
      * 组装一条 FILE 记录（明文，含 $STD_INFO + 1~2×$FILE_NAME + $DATA + $END）。
-     * [plan] 由 [planFileNames] 生成：合法 8.3 名 → 单项 ns=3(link=1)；非 8.3 → 长名+DOS短名(link=2)。
-     * [resident]=true 时 $DATA 驻留（数据在记录内）；否则非驻留（单 run 指向 [dataLcn]）。
      */
     private fun buildFileRecord(
-        recordNo: Long, parentRef: Long, plan: List<Pair<String, Int>>, bytes: ByteArray,
+        recordNo: Long, recordSeq: Long, parentRef: Long, parentSeq: Long,
+        plan: List<Pair<String, Int>>, bytes: ByteArray,
         resident: Boolean, dataLcn: Long, dataClusters: Long,
-    ): ByteArray? {
-        val rec = ByteArray(recordSize)
-        val sectorCount = recordSize / codec.bootSectorSize()
-        val usaCount = sectorCount + 1
-        val usaOff = 0x30
-        // FILE 记录头。
-        rec[0] = 'F'.code.toByte(); rec[1] = 'I'.code.toByte(); rec[2] = 'L'.code.toByte(); rec[3] = 'E'.code.toByte()
-        putU16(rec, 4, usaOff)                 // USA 偏移
-        putU16(rec, 6, usaCount)               // USA 项数（含 USN）
-        putU64(rec, 8, mftMgr.nextLsn())              // $LogFile LSN（递增，Windows 期望非零且单调）
-        putU16(rec, 16, 1)                     // 序列号
-        putU16(rec, 18, plan.size)             // 硬链接数 = $FILE_NAME 属性数（1 或 2）
-        val firstAttrOff = align8(usaOff + usaCount * 2)
-        putU16(rec, 20, firstAttrOff)          // 首属性偏移
-        putU16(rec, 22, FLAG_IN_USE)           // 标志：使用中（非目录）
-        putU16(rec, 0x28, 7)   // next-attr-id (> max used id=6: STD=0/FN=1..2/DATA=6)
-        putU16(rec, 0x2A, 0)
-        putU32(rec, 0x2C, recordNo)            // 本记录号
-
-        var off = firstAttrOff
-        // --- $STANDARD_INFORMATION (0x10, 驻留) ---
-        off = writeStdInfo(rec, off)
-        // --- $FILE_NAME (0x30, 驻留, 1~2 个) ---
-        off = writeFileNameAttrs(rec, off, parentRef, plan, bytes.size.toLong(),
-            if (resident) align8Long(bytes.size.toLong()) else dataClusters * clusterSize, isDir = false)
-        if (off < 0) return null
-        // --- $DATA (0x80) ---
-        off = if (resident) writeResidentData(rec, off, bytes)
-              else writeNonResidentData(rec, off, dataLcn, dataClusters, bytes.size.toLong())
-        if (off < 0) return null
-        // --- $END ---
-        if (off + 8 > recordSize) return null
-        putU32(rec, off, ATTR_END)
-        // 已用大小 / 分配大小。
-        putU32(rec, 0x18, (off + 8).toLong())
-        putU32(rec, 0x1C, recordSize.toLong())
-        return rec
-    }
-
-    /**
-     * 组装 FILE 记录（多段 $DATA）。与 [buildFileRecord] 同布局，仅 $DATA 走多段编码。
-     * [runs] 为绝对 LCN 段列表；[realSize] 为真实字节；总簇数 = runs 之和。
-     */
-    private fun buildFileRecordMulti(
-        recordNo: Long, parentRef: Long, plan: List<Pair<String, Int>>, bytes: ByteArray,
-        runs: List<DataRun>, realSize: Long,
     ): ByteArray? {
         val rec = ByteArray(recordSize)
         val sectorCount = recordSize / codec.bootSectorSize()
@@ -241,9 +266,48 @@ class NtfsDataOps(
         rec[0] = 'F'.code.toByte(); rec[1] = 'I'.code.toByte(); rec[2] = 'L'.code.toByte(); rec[3] = 'E'.code.toByte()
         putU16(rec, 4, usaOff)
         putU16(rec, 6, usaCount)
-        putU64(rec, 8, mftMgr.nextLsn())              // $LogFile LSN（递增）
-        putU16(rec, 16, 1)
-        putU16(rec, 18, plan.size)             // 硬链接数 = $FILE_NAME 属性数（1 或 2）
+        putU64(rec, 8, mftMgr.nextLsn())
+        putU16(rec, 16, recordSeq.toInt() and 0xFFFF)
+        putU16(rec, 18, plan.size)
+        val firstAttrOff = align8(usaOff + usaCount * 2)
+        putU16(rec, 20, firstAttrOff)
+        putU16(rec, 22, FLAG_IN_USE)
+        putU16(rec, 0x28, 7)
+        putU16(rec, 0x2A, 0)
+        putU32(rec, 0x2C, recordNo)
+
+        var off = firstAttrOff
+        off = writeStdInfo(rec, off)
+        off = writeFileNameAttrs(rec, off, parentRef, parentSeq, plan, bytes.size.toLong(),
+            if (resident) align8Long(bytes.size.toLong()) else dataClusters * clusterSize, isDir = false, startAttrId = 1, timestamps = null)
+        if (off < 0) return null
+        off = if (resident) writeResidentData(rec, off, bytes)
+              else writeNonResidentData(rec, off, dataLcn, dataClusters, bytes.size.toLong())
+        if (off < 0) return null
+        if (off + 8 > recordSize) return null
+        putU32(rec, off, ATTR_END)
+        putU32(rec, 0x18, (off + 8).toLong())
+        putU32(rec, 0x1C, recordSize.toLong())
+        return rec
+    }
+
+    /**
+     * 组装 FILE 记录（多段 $DATA）。
+     */
+    private fun buildFileRecordMulti(
+        recordNo: Long, recordSeq: Long, parentRef: Long, parentSeq: Long,
+        plan: List<Pair<String, Int>>, runs: List<DataRun>, realSize: Long,
+    ): ByteArray? {
+        val rec = ByteArray(recordSize)
+        val sectorCount = recordSize / codec.bootSectorSize()
+        val usaCount = sectorCount + 1
+        val usaOff = 0x30
+        rec[0] = 'F'.code.toByte(); rec[1] = 'I'.code.toByte(); rec[2] = 'L'.code.toByte(); rec[3] = 'E'.code.toByte()
+        putU16(rec, 4, usaOff)
+        putU16(rec, 6, usaCount)
+        putU64(rec, 8, mftMgr.nextLsn())
+        putU16(rec, 16, recordSeq.toInt() and 0xFFFF)
+        putU16(rec, 18, plan.size)
         val firstAttrOff = align8(usaOff + usaCount * 2)
         putU16(rec, 20, firstAttrOff)
         putU16(rec, 22, FLAG_IN_USE)
@@ -253,7 +317,7 @@ class NtfsDataOps(
         var off = firstAttrOff
         off = writeStdInfo(rec, off)
         val totalClusters = runs.sumOf { it.length }
-        off = writeFileNameAttrs(rec, off, parentRef, plan, realSize, totalClusters * clusterSize, isDir = false)
+        off = writeFileNameAttrs(rec, off, parentRef, parentSeq, plan, realSize, totalClusters * clusterSize, isDir = false, startAttrId = 1, timestamps = null)
         if (off < 0) return null
         off = writeNonResidentDataMulti(rec, off, runs, realSize)
         if (off < 0) return null
@@ -293,13 +357,16 @@ class NtfsDataOps(
      * 写 1~2 个 $FILE_NAME 属性（由 [plan] 决定）。返回下一属性偏移；越界返回 -1。
      * 每个属性的 attr-instance-id 从 1 递增（STD=0, FN=1, FN2=2, DATA=6）。
      */
-    private fun writeFileNameAttrs(rec: ByteArray, off: Int, parentRef: Long,
-                                   plan: List<Pair<String, Int>>,
-                                   realSize: Long, allocSize: Long, isDir: Boolean): Int {
+    private fun writeFileNameAttrs(
+        rec: ByteArray, off: Int, parentRef: Long, parentSeq: Long,
+        plan: List<Pair<String, Int>>,
+        realSize: Long, allocSize: Long, isDir: Boolean,
+        startAttrId: Int, timestamps: LongArray?,
+    ): Int {
         var p = off
-        var attrId = 1
+        var attrId = startAttrId
         for ((nm, ns) in plan) {
-            p = writeFileNameAttr(rec, p, parentRef, nm, realSize, allocSize, isDir, ns, attrId)
+            p = writeFileNameAttr(rec, p, parentRef, parentSeq, nm, realSize, allocSize, isDir, ns, attrId, timestamps)
             if (p < 0) return -1
             attrId++
         }
@@ -307,25 +374,26 @@ class NtfsDataOps(
     }
 
     /** 写单个 $FILE_NAME 属性，返回下一属性偏移；越界返回 -1。 */
-    private fun writeFileNameAttr(rec: ByteArray, off: Int, parentRef: Long, name: String,
-                                  realSize: Long, allocSize: Long, isDir: Boolean,
-                                  ns: Int, attrId: Int): Int {
-        val fn = buildFileNameForIndex(0L, parentRef, name, realSize, allocSize, isDir, ns)
-        // buildFileNameForIndex 造的是「索引项里的 $FILE_NAME 内容」，这里作属性内容用同一体。
+    private fun writeFileNameAttr(
+        rec: ByteArray, off: Int, parentRef: Long, parentSeq: Long, name: String,
+        realSize: Long, allocSize: Long, isDir: Boolean,
+        ns: Int, attrId: Int, timestamps: LongArray?,
+    ): Int {
+        val fn = buildFileNameForIndex(0L, parentRef, name, realSize, allocSize, isDir, ns, parentSeq, timestamps)
         val contentLen = fn.size
         val hdr = 0x18
         val total = align8(hdr + contentLen)
         if (off + total > recordSize) return -1
         putU32(rec, off, ATTR_FILE_NAME)
         putU32(rec, off + 4, total.toLong())
-        rec[off + 8] = 0                       // 驻留
-        rec[off + 9] = 0                       // 名长 0（属性名，非文件名）
+        rec[off + 8] = 0
+        rec[off + 9] = 0
         putU16(rec, off + 10, 0)
-        putU16(rec, off + 12, 0)               // flags（0x0C，非压缩/加密/稀疏）
-        putU16(rec, off + 14, attrId)          // attr instance id（0x0E）
+        putU16(rec, off + 12, 0)
+        putU16(rec, off + 14, attrId and 0xFFFF)
         putU32(rec, off + 0x10, contentLen.toLong())
         putU16(rec, off + 0x14, hdr)
-        rec[off + 0x16] = 1                    // indexed flag（$FILE_NAME 常置 1）
+        rec[off + 0x16] = 1
         System.arraycopy(fn, 0, rec, off + hdr, contentLen)
         return off + total
     }
@@ -396,25 +464,40 @@ class NtfsDataOps(
     }
 
     private fun writeClustersData(lcn: Long, bytes: ByteArray) {
-        val logical = lcn * clusterSize
-        // 整簇写：不足一簇的尾部补零。
-        val full = ByteArray(((bytes.size + clusterSize - 1) / clusterSize) * clusterSize)
-        System.arraycopy(bytes, 0, full, 0, bytes.size)
-        reader.write(logical, full, 0, full.size)
+        // 逐簇流式写入（仅尾簇不足整簇时分配单簇补零缓冲），避免整文件翻倍拷贝 OOM。
+        val fullClusters = bytes.size / clusterSize
+        val fullBytes = fullClusters * clusterSize
+        if (fullBytes > 0) {
+            reader.write(lcn * clusterSize, bytes, 0, fullBytes)
+        }
+        val tail = bytes.size - fullBytes
+        if (tail > 0) {
+            val pad = ByteArray(clusterSize)
+            System.arraycopy(bytes, fullBytes, pad, 0, tail)
+            reader.write((lcn + fullClusters) * clusterSize, pad, 0, clusterSize)
+        }
     }
 
-    /** 写多段簇数据：按段顺序写，每段内整簇写、尾簇补零。 */
+    /** 写多段簇数据：按段逐簇写，避免整段分配 OOM 与 Int 溢出，尾簇补零。 */
     private fun writeMultiClustersData(runs: List<DataRun>, bytes: ByteArray) {
         var off = 0
         for (r in runs) {
-            val segBytes = (r.length * clusterSize).toInt()
-            val chunk = minOf(segBytes, bytes.size - off)
-            if (chunk <= 0) break
-            val logical = r.lcn * clusterSize
-            val block = if (chunk == segBytes) bytes.copyOfRange(off, off + chunk)
-                        else ByteArray(segBytes).also { System.arraycopy(bytes, off, it, 0, chunk) }
-            reader.write(logical, block, 0, block.size)
-            off += chunk
+            var c = 0L
+            while (c < r.length && off < bytes.size) {
+                val remain = bytes.size - off
+                val logical = (r.lcn + c) * clusterSize
+                if (remain >= clusterSize) {
+                    reader.write(logical, bytes, off, clusterSize)
+                    off += clusterSize
+                } else {
+                    val pad = ByteArray(clusterSize)
+                    System.arraycopy(bytes, off, pad, 0, remain)
+                    reader.write(logical, pad, 0, clusterSize)
+                    off += remain
+                }
+                c++
+            }
+            if (off >= bytes.size) break
         }
     }
 
@@ -422,34 +505,28 @@ class NtfsDataOps(
 
     /**
      * 删除目录 [dirRef] 下的文件 [name]。释放其数据簇 + MFT 记录 + 父目录索引项（含孪生 DOS 短名项）。
-     * removeIndexEntry 按 mftRef 删全部孪生项，无需改造。
      */
     internal fun ntfsDeleteFile(dirRef: Long, name: String): Boolean {
-        // 先找到目标 MFT 记录号。
-        val target = listDirEntriesWithRef(dirRef).firstOrNull { it.second == name }?.first ?: return false
+        val (target, actualName) = findDirEntryRef(dirRef, name) ?: return false
         val rec = mftMgr.readMftRecord(target) ?: return false
+        // 拒绝用 deleteFile 删除目录，防止目录子树与 $INDEX_ALLOCATION 泄漏。
+        if ((u16(rec, 0x16) and FLAG_DIRECTORY) != 0) return false
         val attrs = parseAttrs(rec)
-        // 先在内存中解析非驻留 $DATA 的 run 列表，但不动盘（延迟到最后释放）。
+        if (hasAttributeList(attrs)) return false
         val pendingRuns = ArrayList<Pair<Long, Long>>()
         val data = findAttr(attrs, ATTR_DATA)
         if (data != null && data.nonResident) {
             val runs = decodeRuns(data.recordBuf, data.runsOffset)
             for (run in runs) if (!run.sparse) pendingRuns.add(Pair(run.lcn, run.length))
         }
-        // 第一个动盘步骤：从父目录删索引项。失败则原盘未变，直接返回。
-        if (!index.removeIndexEntry(dirRef, name)) return false
-        // 索引项已成功删除，文件已不可达。标记 FILE 记录不再使用（清 in-use 标志）+ 释放 MFT 位。
+        if (!index.removeIndexEntry(dirRef, actualName)) return false
         val flags = u16(rec, 0x16) and FLAG_IN_USE.inv()
         val nr = rec.copyOf()
         putU16(nr, 0x16, flags)
-        // 序列号 +1（NTFS 删除惯例）。
-        putU16(nr, 16, (u16(rec, 16) + 1) and 0xFFFF)
-        // 写回 FILE 记录（清 IN_USE + 序列号+1）。失败则中止：不释放 MFT 位、不释放 $DATA 簇。
-        // 此时 removeIndexEntry 已使文件不可达，簇仍占位（仅空间泄漏，chkdsk 可回收），
-        // 避免 MFT 位与簇被提前释放而复用，导致两文件交叉损坏。
+        putU16(nr, 16, mftMgr.nextSequenceNumber(u16(rec, 16)))
+        putU64(nr, 8, mftMgr.nextLsn())
         if (!mftMgr.writeMftRecord(target, nr)) return false
         mftMgr.freeMftRecord(target)
-        // 最后才释放 $DATA 的簇：此前任一步失败都不会导致簇被提前释放而复用。
         for (run in pendingRuns) mftMgr.freeClusters(run.first, run.second)
         return true
     }
@@ -472,32 +549,32 @@ class NtfsDataOps(
      *   → writeMftRecord → insertIndexEntry（1~2 项）。任何步骤失败回滚已分配的 MFT 记录。
      */
     internal fun ntfsMkDir(dirRef: Long, name: String): Long {
-        if (name.isEmpty() || name.length > 255) return 0L
-        if (index.listDirEntries(dirRef).any { it.name.equals(name, ignoreCase = false) }) return 0L
+        if (!isValidName(name)) return 0L
+        if (index.listDirEntries(dirRef).any { nameMatches(it.name, name) }) return 0L
         val existingShortNames = index.listDosShortNamesWithRef(dirRef).map { it.first }.toSet()
         val plan = planFileNames(name, existingShortNames)
         val newRef = mftMgr.allocMftRecord()
         if (newRef < 0) return 0L
-        val rec = buildDirRecord(newRef, dirRef, plan)
+        val newSeq = mftMgr.readRecordSequence(newRef)
+        val parentSeq = mftMgr.readRecordSequence(dirRef)
+        val rec = buildDirRecord(newRef, newSeq, dirRef, parentSeq, plan)
         if (rec == null) { mftMgr.freeMftRecord(newRef); return 0L }
         if (!mftMgr.writeMftRecord(newRef, rec)) { mftMgr.freeMftRecord(newRef); return 0L }
-        // 插入 1~2 个索引项（长名 + DOS 短名孪生项）。
         val inserted = ArrayList<String>()
         var allInserted = true
         for ((nm, ns) in plan) {
-            val fnContent = buildFileNameForIndex(0L, dirRef, nm, 0L, 0L, isDir = true, ns = ns)
-            if (!index.insertIndexEntry(dirRef, fnContent, newRef)) {
+            val fnContent = buildFileNameForIndex(0L, dirRef, nm, 0L, 0L, isDir = true, ns = ns, parentSeq = parentSeq)
+            if (!index.insertIndexEntry(dirRef, fnContent, newRef, newSeq)) {
                 allInserted = false
                 break
             }
             inserted.add(nm)
         }
         if (!allInserted) {
-            // 回滚已插入索引项 + 标记记录未用。
             for (nm in inserted) index.removeIndexEntry(dirRef, nm)
             val bad = rec.copyOf()
             putU16(bad, 0x16, u16(rec, 0x16) and FLAG_IN_USE.inv())
-            putU16(bad, 16, (u16(rec, 16) + 1) and 0xFFFF)
+            putU16(bad, 16, mftMgr.nextSequenceNumber(u16(rec, 16)))
             mftMgr.writeMftRecord(newRef, bad)
             mftMgr.freeMftRecord(newRef)
             return 0L
@@ -505,12 +582,10 @@ class NtfsDataOps(
         return newRef
     }
 
-    /**
-     * 组建目录 FILE 记录：FILE 头（FLAG_IN_USE|FLAG_DIRECTORY）+ $STANDARD_INFORMATION
-     *   + 1~2×$FILE_NAME（isDir）+ $INDEX_ROOT 空树（$I30，末项 LAST）+ $END。
-     * 与 [buildFileRecord] 区别：无 $DATA，多 $INDEX_ROOT；记录头标志含 DIRECTORY。
-     */
-    private fun buildDirRecord(recordNo: Long, parentRef: Long, plan: List<Pair<String, Int>>): ByteArray? {
+    private fun buildDirRecord(
+        recordNo: Long, recordSeq: Long, parentRef: Long, parentSeq: Long,
+        plan: List<Pair<String, Int>>,
+    ): ByteArray? {
         val rec = ByteArray(recordSize)
         val sectorCount = recordSize / codec.bootSectorSize()
         val usaCount = sectorCount + 1
@@ -518,9 +593,9 @@ class NtfsDataOps(
         rec[0] = 'F'.code.toByte(); rec[1] = 'I'.code.toByte(); rec[2] = 'L'.code.toByte(); rec[3] = 'E'.code.toByte()
         putU16(rec, 4, usaOff)
         putU16(rec, 6, usaCount)
-        putU64(rec, 8, mftMgr.nextLsn())              // $LogFile LSN（递增）
-        putU16(rec, 16, 1)
-        putU16(rec, 18, plan.size)             // 硬链接数 = $FILE_NAME 属性数（1 或 2）
+        putU64(rec, 8, mftMgr.nextLsn())
+        putU16(rec, 16, recordSeq.toInt() and 0xFFFF)
+        putU16(rec, 18, plan.size)
         val firstAttrOff = align8(usaOff + usaCount * 2)
         putU16(rec, 20, firstAttrOff)
         putU16(rec, 22, FLAG_IN_USE or FLAG_DIRECTORY)
@@ -529,9 +604,9 @@ class NtfsDataOps(
         putU32(rec, 0x2C, recordNo)
         var off = firstAttrOff
         off = writeStdInfo(rec, off, isDir = true)
-        off = writeFileNameAttrs(rec, off, parentRef, plan, 0L, 0L, isDir = true)
+        off = writeFileNameAttrs(rec, off, parentRef, parentSeq, plan, 0L, 0L, isDir = true, startAttrId = 1, timestamps = null)
         if (off < 0) return null
-        off = index.writeEmptyIndexRootAttr(rec, off, 2)
+        off = index.writeEmptyIndexRootAttr(rec, off, 3)
         if (off < 0) return null
         if (off + 8 > recordSize) return null
         putU32(rec, off, ATTR_END)
@@ -540,80 +615,68 @@ class NtfsDataOps(
         return rec
     }
 
-    /**
-     * 重命名 [dirRef] 下 [oldName] 为 [newName]。
-     * 改目标 FILE 记录的 $FILE_NAME 属性区（保留 parentRef/时间/size，仅换名+ns 策略）
-     *   + 父目录索引项删旧名（含孪生）插新名（1~2 项）。保守拒绝：新名已存在 / 名超长 / 记录放不下。
-     */
     internal fun ntfsRename(dirRef: Long, oldName: String, newName: String): Boolean {
-        if (newName.isEmpty() || newName.length > 255) return false
+        if (!isValidName(newName)) return false
         if (oldName == newName) return true
-        val target = listDirEntriesWithRef(dirRef).firstOrNull { it.second == oldName }?.first ?: return false
-        if (index.listDirEntries(dirRef).any { it.name.equals(newName, ignoreCase = false) }) return false
+        val (target, actualOldName) = findDirEntryRef(dirRef, oldName) ?: return false
+        val sameIgnoreCase = nameMatches(actualOldName, newName)
+        if (!sameIgnoreCase && index.listDirEntries(dirRef).any { nameMatches(it.name, newName) }) return false
         val rec = mftMgr.readMftRecord(target) ?: return false
         val attrs = parseAttrs(rec)
+        if (hasAttributeList(attrs)) return false
         val realSize = readDataRealSize(attrs)
         val allocSize = readDataAllocSize(attrs)
         val isDir = (u16(rec, 0x16) and FLAG_DIRECTORY) != 0
+        val targetSeq = u16(rec, 16).toLong().let { if (it == 0L) 1L else it }
+        val parentSeq = mftMgr.readRecordSequence(dirRef)
+        val origTimestamps = readExistingFnTimestamps(rec)
 
-        // 保留旧 plan 供回滚。
         val oldPlan = readFileNamePlan(rec)
-
-        // 规划新名（排除自身的 DOS 短名，避免 ~N 碰撞自身旧短名）。
         val existingShortNames = index.listDosShortNamesWithRef(dirRef)
             .filter { it.second != target }
             .map { it.first }.toSet()
         val newPlan = planFileNames(newName, existingShortNames)
 
-        // 重写 FN 区（1~2 旧 → 1~2 新，平移后续属性，更新 link count）。
-        val newRec = rewriteFileNameSection(rec, dirRef, newPlan, realSize, allocSize, isDir) ?: return false
+        val newRec = rewriteFileNameSection(rec, dirRef, parentSeq, newPlan, realSize, allocSize, isDir, origTimestamps)
+            ?: return false
         if (!mftMgr.writeMftRecord(target, newRec)) return false
 
-        // 删旧索引项（removeIndexEntry 按 mftRef 删全部孪生）。
-        if (!index.removeIndexEntry(dirRef, oldName)) {
-            // 回滚记录。
-            val rolled = rewriteFileNameSection(newRec, dirRef, oldPlan, realSize, allocSize, isDir)
+        if (!index.removeIndexEntry(dirRef, actualOldName)) {
+            val rolled = rewriteFileNameSection(newRec, dirRef, parentSeq, oldPlan, realSize, allocSize, isDir, origTimestamps)
             if (rolled != null) mftMgr.writeMftRecord(target, rolled)
             return false
         }
 
-        // 插新索引项（1~2 项）。
         val inserted = ArrayList<String>()
         var allInserted = true
         for ((nm, ns) in newPlan) {
-            val fnContent = buildFileNameForIndex(0L, dirRef, nm, realSize, allocSize, isDir, ns)
-            if (!index.insertIndexEntry(dirRef, fnContent, target)) {
+            val fnContent = buildFileNameForIndex(0L, dirRef, nm, realSize, allocSize, isDir, ns, parentSeq, origTimestamps)
+            if (!index.insertIndexEntry(dirRef, fnContent, target, targetSeq)) {
                 allInserted = false
                 break
             }
             inserted.add(nm)
         }
         if (!allInserted) {
-            // 回滚：删已插新项 → 重插旧项 → 回滚记录。
             for (nm in inserted) index.removeIndexEntry(dirRef, nm)
             for ((nm, ns) in oldPlan) {
-                val fnContent = buildFileNameForIndex(0L, dirRef, nm, realSize, allocSize, isDir, ns)
-                index.insertIndexEntry(dirRef, fnContent, target)
+                val fnContent = buildFileNameForIndex(0L, dirRef, nm, realSize, allocSize, isDir, ns, parentSeq, origTimestamps)
+                index.insertIndexEntry(dirRef, fnContent, target, targetSeq)
             }
-            val rolled = rewriteFileNameSection(newRec, dirRef, oldPlan, realSize, allocSize, isDir)
+            val rolled = rewriteFileNameSection(newRec, dirRef, parentSeq, oldPlan, realSize, allocSize, isDir, origTimestamps)
             if (rolled != null) mftMgr.writeMftRecord(target, rolled)
             return false
         }
         return true
     }
 
-    /**
-     * 重写 $FILE_NAME 属性区：移除所有旧 $FILE_NAME（1~2 个），写入 [plan] 指定的新 FN 属性，
-     * 平移后续属性（$DATA/$INDEX_ROOT 等），更新硬链接数（=plan.size）。放不下返回 null。
-     * 保留 parentRef / 4 时间戳 / allocSize / realSize / flags / reparse（由 [plan] 的 ns 决定 namespace）。
-     */
     private fun rewriteFileNameSection(
-        rec: ByteArray, parentRef: Long, plan: List<Pair<String, Int>>,
-        realSize: Long, allocSize: Long, isDir: Boolean,
+        rec: ByteArray, parentRef: Long, parentSeq: Long, plan: List<Pair<String, Int>>,
+        realSize: Long, allocSize: Long, isDir: Boolean, timestamps: LongArray?,
     ): ByteArray? {
+        if (hasAttributeList(parseAttrs(rec))) return null
         val recUsed = u32(rec, 0x18).toInt()
 
-        // 定位 FN 属性区范围（$FILE_NAME 在记录中连续：STD_INFO 之后、$DATA/$INDEX_ROOT 之前）。
         var firstFnOff = -1
         var lastFnEnd = -1
         var off = u16(rec, 0x14)
@@ -636,7 +699,6 @@ class NtfsDataOps(
         if (recUsed + delta > recordSize) return null
 
         val newRec = rec.copyOf()
-        // 平移 FN 区后续属性。
         val afterOff = lastFnEnd
         val moveLen = recUsed - afterOff
         if (moveLen > 0) {
@@ -651,16 +713,18 @@ class NtfsDataOps(
                 }
             }
         }
-        // 清零旧 FN 区（防止新 FN 比旧短时残留）。
         for (i in firstFnOff until firstFnOff + newFnTotal) {
             if (i < recordSize) newRec[i] = 0
         }
-        // 写新 FN 属性。
-        val writeResult = writeFileNameAttrs(newRec, firstFnOff, parentRef, plan, realSize, allocSize, isDir)
+        // 从记录原有 next-attr-id 分配新属性实例 ID，避免在 Windows 创建的记录上发生 ID 冲突。
+        val baseAttrId = maxOf(u16(rec, 0x28), 1)
+        val writeResult = writeFileNameAttrs(
+            newRec, firstFnOff, parentRef, parentSeq, plan, realSize, allocSize, isDir, baseAttrId, timestamps
+        )
         if (writeResult < 0) return null
-        // 更新硬链接数。
         putU16(newRec, 18, plan.size)
-        // 更新已用大小。
+        putU16(newRec, 0x28, (baseAttrId + plan.size) and 0xFFFF)
+        putU64(newRec, 8, mftMgr.nextLsn())
         putU32(newRec, 0x18, (recUsed + delta).toLong())
         return newRec
     }
@@ -691,89 +755,112 @@ class NtfsDataOps(
      * 改 $FILE_NAME 的 parentRef + 重建 FN 区（DOS 短名可能在目标目录冲突 → 重新规划）
      *   + 父目录索引项删旧（含孪生）插新（1~2 项）。不搬数据簇。保守拒绝：目标已存在同名。
      */
+    /** 检查 [candidateDescendant] 是否等于 [ancestorRef] 或位于其子树中（防目录移动成环）。 */
+    private fun isSameOrDescendant(ancestorRef: Long, candidateDescendant: Long): Boolean {
+        var cur = candidateDescendant
+        val visited = HashSet<Long>()
+        while (cur >= 0L && visited.add(cur)) {
+            if (cur == ancestorRef) return true
+            if (cur == MFT_ROOT_DIR) return false
+            val rec = mftMgr.readMftRecord(cur) ?: break
+            val fnAttr = parseAttrs(rec).firstOrNull { it.type == ATTR_FILE_NAME && it.name.isEmpty() && !it.nonResident }
+                ?: break
+            val v = fnAttr.residentValue()
+            if (v.size < 8) break
+            cur = u64(v, 0) and 0x0000FFFFFFFFFFFFL
+        }
+        return false
+    }
+
     internal fun ntfsMove(srcDirRef: Long, name: String, dstDirRef: Long): Boolean {
         if (srcDirRef == dstDirRef) return true
-        val target = listDirEntriesWithRef(srcDirRef).firstOrNull { it.second == name }?.first ?: return false
-        if (index.listDirEntries(dstDirRef).any { it.name.equals(name, ignoreCase = false) }) return false
+        val (target, actualName) = findDirEntryRef(srcDirRef, name) ?: return false
+        if (index.listDirEntries(dstDirRef).any { nameMatches(it.name, actualName) }) return false
         val rec = mftMgr.readMftRecord(target) ?: return false
         val attrs = parseAttrs(rec)
+        if (hasAttributeList(attrs)) return false
         val realSize = readDataRealSize(attrs)
         val allocSize = readDataAllocSize(attrs)
         val isDir = (u16(rec, 0x16) and FLAG_DIRECTORY) != 0
+        if (isDir && isSameOrDescendant(target, dstDirRef)) return false
 
+        val targetSeq = u16(rec, 16).toLong().let { if (it == 0L) 1L else it }
+        val srcParentSeq = mftMgr.readRecordSequence(srcDirRef)
+        val dstParentSeq = mftMgr.readRecordSequence(dstDirRef)
+        val origTimestamps = readExistingFnTimestamps(rec)
         val oldPlan = readFileNamePlan(rec)
 
-        // 在目标目录规划名（DOS 短名可能需重新生成以避免冲突）。
         val existingShortNames = index.listDosShortNamesWithRef(dstDirRef)
             .filter { it.second != target }
             .map { it.first }.toSet()
-        val newPlan = planFileNames(name, existingShortNames)
+        val newPlan = planFileNames(actualName, existingShortNames)
 
-        // 重写 FN 区（新 parentRef + 新 plan）。
-        val newRec = rewriteFileNameSection(rec, dstDirRef, newPlan, realSize, allocSize, isDir) ?: return false
+        val newRec = rewriteFileNameSection(rec, dstDirRef, dstParentSeq, newPlan, realSize, allocSize, isDir, origTimestamps)
+            ?: return false
         if (!mftMgr.writeMftRecord(target, newRec)) return false
 
-        // 删源目录索引项（含孪生 DOS 短名项）。
-        if (!index.removeIndexEntry(srcDirRef, name)) {
-            val rolled = rewriteFileNameSection(newRec, srcDirRef, oldPlan, realSize, allocSize, isDir)
+        if (!index.removeIndexEntry(srcDirRef, actualName)) {
+            val rolled = rewriteFileNameSection(newRec, srcDirRef, srcParentSeq, oldPlan, realSize, allocSize, isDir, origTimestamps)
             if (rolled != null) mftMgr.writeMftRecord(target, rolled)
             return false
         }
 
-        // 插目标目录索引项（1~2 项）。
         val inserted = ArrayList<String>()
         var allInserted = true
         for ((nm, ns) in newPlan) {
-            val fnContent = buildFileNameForIndex(0L, dstDirRef, nm, realSize, allocSize, isDir, ns)
-            if (!index.insertIndexEntry(dstDirRef, fnContent, target)) {
+            val fnContent = buildFileNameForIndex(0L, dstDirRef, nm, realSize, allocSize, isDir, ns, dstParentSeq, origTimestamps)
+            if (!index.insertIndexEntry(dstDirRef, fnContent, target, targetSeq)) {
                 allInserted = false
                 break
             }
             inserted.add(nm)
         }
         if (!allInserted) {
-            // 回滚：删目标已插项 → 重插源项 → 回滚记录。
             for (nm in inserted) index.removeIndexEntry(dstDirRef, nm)
             for ((nm, ns) in oldPlan) {
-                val fnContent = buildFileNameForIndex(0L, srcDirRef, nm, realSize, allocSize, isDir, ns)
-                index.insertIndexEntry(srcDirRef, fnContent, target)
+                val fnContent = buildFileNameForIndex(0L, srcDirRef, nm, realSize, allocSize, isDir, ns, srcParentSeq, origTimestamps)
+                index.insertIndexEntry(srcDirRef, fnContent, target, targetSeq)
             }
-            val rolled = rewriteFileNameSection(newRec, srcDirRef, oldPlan, realSize, allocSize, isDir)
+            val rolled = rewriteFileNameSection(newRec, srcDirRef, srcParentSeq, oldPlan, realSize, allocSize, isDir, origTimestamps)
             if (rolled != null) mftMgr.writeMftRecord(target, rolled)
             return false
         }
         return true
     }
 
-    /**
-     * 删除 [dirRef] 下的子目录 [name]。recursive=false 仅删空目录；true 递归清空后删。
-     * 释放目录 $INDEX_ALLOCATION 的簇 + 标记 FILE 记录未用 + freeMftRecord + 父索引项。
-     */
     internal fun ntfsRmDir(dirRef: Long, name: String, recursive: Boolean): Boolean {
-        val target = listDirEntriesWithRef(dirRef).firstOrNull { it.second == name }?.first ?: return false
-        val rec = mftMgr.readMftRecord(target) ?: return false
-        if ((u16(rec, 0x16) and FLAG_DIRECTORY) == 0) return false
+        val (target, actualName) = findDirEntryRef(dirRef, name) ?: return false
+        val initialRec = mftMgr.readMftRecord(target) ?: return false
+        if ((u16(initialRec, 0x16) and FLAG_DIRECTORY) == 0) return false
+        if (hasAttributeList(parseAttrs(initialRec))) return false
         val children = index.listDirEntries(target)
         if (children.isNotEmpty() && !recursive) return false
         if (recursive) {
             for (c in children) {
-                if (c.isDirectory) ntfsRmDir(target, c.name, true)
-                else ntfsDeleteFile(target, c.name)
+                val ok = if (c.isDirectory) ntfsRmDir(target, c.name, true)
+                         else ntfsDeleteFile(target, c.name)
+                if (!ok) return false
             }
             if (index.listDirEntries(target).isNotEmpty()) return false
         }
-        if (!index.removeIndexEntry(dirRef, name)) return false
-        val attrs = parseAttrs(rec)
-        val alloc = findAttr(attrs, ATTR_INDEX_ALLOCATION, "\$I30")
+        // 递归删除子项可能已重建/收缩并释放目标目录旧的 $INDEX_ALLOCATION 簇，
+        // 必须重读最新 MFT 记录，避免双重释放旧簇或回写过期记录快照。
+        val freshRec = mftMgr.readMftRecord(target) ?: return false
+        val pendingAllocRuns = ArrayList<Pair<Long, Long>>()
+        val freshAttrs = parseAttrs(freshRec)
+        val alloc = findAttr(freshAttrs, ATTR_INDEX_ALLOCATION, "\$I30")
         if (alloc != null && alloc.nonResident) {
             val runs = decodeRuns(alloc.recordBuf, alloc.runsOffset)
-            for (run in runs) if (!run.sparse) mftMgr.freeClusters(run.lcn, run.length)
+            for (run in runs) if (!run.sparse) pendingAllocRuns.add(Pair(run.lcn, run.length))
         }
-        val nr = rec.copyOf()
-        putU16(nr, 0x16, u16(rec, 0x16) and FLAG_IN_USE.inv())
-        putU16(nr, 16, (u16(rec, 16) + 1) and 0xFFFF)
-        mftMgr.writeMftRecord(target, nr)
+        if (!index.removeIndexEntry(dirRef, actualName)) return false
+        val nr = freshRec.copyOf()
+        putU16(nr, 0x16, u16(freshRec, 0x16) and FLAG_IN_USE.inv())
+        putU16(nr, 16, mftMgr.nextSequenceNumber(u16(freshRec, 16)))
+        putU64(nr, 8, mftMgr.nextLsn())
+        if (!mftMgr.writeMftRecord(target, nr)) return false
         mftMgr.freeMftRecord(target)
+        for (run in pendingAllocRuns) mftMgr.freeClusters(run.first, run.second)
         return true
     }
 

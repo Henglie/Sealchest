@@ -66,6 +66,12 @@ interface VolumeFs {
     fun invalidateFsInfo()
 
     /**
+     * 挂载前卷是否原本就带有脏位。若挂载前已脏，则本次写事务结束后不得代为清脏，
+     * 留给宿主 chkdsk 检查修复先前的不一致。仅 NTFS 覆盖，其余默认 false。
+     */
+    fun wasDirtyAtMount(): Boolean = false
+
+    /**
      * 写事务**整体成功落盘后**调：清「卷脏」标记，使卸载后 Windows 挂载看到 clean 卷、
      * 免触发 chkdsk。仅 NTFS 覆盖（清 $Volume dirty 位）；FAT/exFAT 无此概念，默认空实现。
      * 崩溃安全：写事务开头 [invalidateFsInfo] 前已置脏并随数据一起 flush，任何中途崩溃

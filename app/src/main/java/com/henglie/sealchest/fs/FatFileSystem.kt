@@ -128,32 +128,52 @@ class FatFileSystem private constructor(
      * 解析一段目录区字节为条目列表。处理 VFAT 长名（LFN）合成、
      * 删除项（0xE5）、卷标 / 系统项过滤、0x00 结束标记。
      */
+    /** 校验连续 LFN 项的序号链与 8.3 短名校验和，有效时合成长名，孤儿/损坏 LFN 返回 null。 */
+    private fun resolveValidatedLfn(dir: ByteArray, lfnPositions: List<Int>, shortOff: Int): String? {
+        if (lfnPositions.isEmpty()) return null
+        val expectedChecksum = lfnChecksum(dir.copyOfRange(shortOff, shortOff + 11))
+        val count = lfnPositions.size
+        for (idx in 0 until count) {
+            val pos = lfnPositions[idx]
+            val seqByte = dir[pos].toInt() and 0xFF
+            val expectedSeq = count - idx
+            if (idx == 0) {
+                if ((seqByte and 0x40) == 0 || (seqByte and 0x1F) != expectedSeq) return null
+            } else {
+                if ((seqByte and 0x40) != 0 || (seqByte and 0x1F) != expectedSeq) return null
+            }
+            if (dir[pos + 12].toInt() != 0) return null
+            if ((dir[pos + 13].toInt() and 0xFF) != expectedChecksum) return null
+            if (dir[pos + 26].toInt() != 0 || dir[pos + 27].toInt() != 0) return null
+        }
+        val sb = StringBuilder()
+        for (idx in count - 1 downTo 0) {
+            sb.append(parseLfnPart(dir, lfnPositions[idx]))
+        }
+        return sb.toString().trimEnd('\uFFFF', '\u0000')
+    }
+
     private fun listDirEntries(dir: ByteArray): List<FsEntry> {
         val out = ArrayList<FsEntry>()
-        val lfnParts = ArrayList<String>()   // 逆序累积的 LFN 片段
+        val lfnPositions = ArrayList<Int>()   // 逆序累积的 LFN 项下标
         var i = 0
         while (i + 32 <= dir.size) {
             val first = dir[i].toInt() and 0xFF
             if (first == 0x00) break                    // 目录结束
-            if (first == 0xE5) { i += 32; lfnParts.clear(); continue }  // 已删除
+            if (first == 0xE5) { i += 32; lfnPositions.clear(); continue }  // 已删除
 
             val attr = dir[i + 11].toInt() and 0xFF
             if (attr and 0x0F == 0x0F) {                // LFN 项
-                lfnParts.add(parseLfnPart(dir, i))
+                lfnPositions.add(i)
                 i += 32
                 continue
             }
             if (attr and 0x08 != 0) {                   // 卷标项，跳过（含 FAT32 根卷标）
-                i += 32; lfnParts.clear(); continue
+                i += 32; lfnPositions.clear(); continue
             }
 
-            val name = if (lfnParts.isNotEmpty()) {
-                // LFN 片段是逆序存的（seq 从大到小写入），拼回来要反转。
-                lfnParts.reversed().joinToString("").trimEnd('￿', ' ', '\u0000')
-            } else {
-                parseShortName(dir, i)
-            }
-            lfnParts.clear()
+            val name = resolveValidatedLfn(dir, lfnPositions, i) ?: parseShortName(dir, i)
+            lfnPositions.clear()
 
             val isDir = attr and 0x10 != 0
             val firstCluster = readFirstCluster(dir, i)
@@ -474,30 +494,43 @@ class FatFileSystem private constructor(
 
     // ---- 短名（8.3）生成 + 消歧 ----
 
-    /** 字符是否可出现在 8.3 短名里（点也排除，点仅作 base/ext 分隔概念）。 */
+    /** 校验 FAT 文件名合法性（1..255 字符，排除 . / .. / 控制符 / 非法路径符）。 */
+    private fun isValidFatName(name: String): Boolean {
+        if (name.isEmpty() || name.length > 255 || name == "." || name == "..") return false
+        for (c in name) {
+            if (c.code < 0x20) return false
+            when (c) {
+                '"', '*', '/', ':', '<', '>', '?', '\\', '|' -> return false
+            }
+        }
+        return true
+    }
+
+    /** 严格 FAT 规范合法 8.3 大写 ASCII 字符集（不含空格、非 ASCII、+ , ; = [ ] 等非法字符）。 */
     private fun isShortNameChar(c: Char): Boolean {
-        if (c.code < 0x20) return false
+        if (c in 'A'..'Z' || c in '0'..'9') return true
         return when (c) {
-            '"', '*', '/', ':', '<', '>', '?', '\\', '|', '.' -> false
-            else -> true
+            '!', '#', '$', '%', '&', '\'', '(', ')', '-', '@', '^', '_', '`', '{', '}', '~' -> true
+            else -> false
         }
     }
 
-    /** 名字是否需要 LFN（不满足纯 8.3 大写合法名时为真）。 */
+    /** 名字是否需要 LFN（不满足严格纯 ASCII 8.3 大写合法名时一律走 LFN）。 */
     private fun needsLfn(name: String): Boolean {
         val dot = name.lastIndexOf('.')
+        if (dot >= 0 && name.indexOf('.') != dot) return true   // 多点必须 LFN
         val base: String
         val ext: String
         if (dot > 0 && dot < name.length - 1) {
             base = name.substring(0, dot); ext = name.substring(dot + 1)
-        } else if (dot <= 0) {
+        } else if (dot < 0) {
             base = name; ext = ""
         } else {
             return true   // 以点开头或结尾
         }
         if (base.isEmpty() || base.length > 8) return true
         if (ext.length > 3) return true
-        fun ok(s: String) = s == s.uppercase() && s.all { isShortNameChar(it) }
+        fun ok(s: String) = s.all { isShortNameChar(it) }
         return !ok(base) || (ext.isNotEmpty() && !ok(ext))
     }
 
@@ -536,9 +569,16 @@ class FatFileSystem private constructor(
         } else {
             rawBase = name.substring(0, dot); rawExt = ""
         }
-        fun clean(s: String) =
-            s.uppercase().map { if (isShortNameChar(it)) it else '_' }.joinToString("")
-        val cleanBase = clean(rawBase)
+        fun clean(s: String): String {
+            val sb = StringBuilder(s.length)
+            for (ch in s) {
+                val u = if (ch in 'a'..'z') (ch.code - 32).toChar() else ch
+                if (isShortNameChar(u)) sb.append(u)
+                else if (u != ' ' && u != '.') sb.append('_')
+            }
+            return sb.toString()
+        }
+        val cleanBase = clean(rawBase).ifEmpty { "_" }
         val cleanExt = clean(rawExt)
 
         val short11 = ByteArray(11) { 0x20 }
@@ -703,6 +743,7 @@ class FatFileSystem private constructor(
     private fun locateEntry(ctx: DirContext, name: String): EntryLoc? {
         val buf = ctx.buf
         val lfnPositions = ArrayList<Int>()
+        var ciMatch: EntryLoc? = null
         var i = 0
         while (i + 32 <= buf.size) {
             val first = buf[i].toInt() and 0xFF
@@ -712,16 +753,17 @@ class FatFileSystem private constructor(
             if (attr and 0x0F == 0x0F) { lfnPositions.add(i); i += 32; continue }
             if (attr and 0x08 != 0) { lfnPositions.clear(); i += 32; continue }
             val sn = parseShortName(buf, i)
-            val ln = if (lfnPositions.isNotEmpty()) {
-                lfnPositions.map { parseLfnPart(buf, it) }
-                    .reversed().joinToString("")
-                    .trimEnd('\uFFFF', ' ', '\u0000')
-            } else sn
-            if (ln == name || sn == name) return EntryLoc(i, ArrayList(lfnPositions))
+            val validLfn = resolveValidatedLfn(buf, lfnPositions, i)
+            val ln = validLfn ?: sn
+            val ownedLfn = if (validLfn != null) ArrayList(lfnPositions) else emptyList()
+            if (ln == name || sn == name) return EntryLoc(i, ownedLfn)
+            if (ciMatch == null && (ln.equals(name, ignoreCase = true) || sn.equals(name, ignoreCase = true))) {
+                ciMatch = EntryLoc(i, ownedLfn)
+            }
             lfnPositions.clear()
             i += 32
         }
-        return null
+        return ciMatch
     }
 
     // ---- 公开 API ----
@@ -740,6 +782,9 @@ class FatFileSystem private constructor(
         dirFirstCluster: Long, name: String, isDir: Boolean,
         firstCluster: Long, size: Long,
     ): AddEntryResult {
+        if (!isValidFatName(name)) {
+            return AddEntryResult(false, ByteArray(11), "非法文件名: $name")
+        }
         val needLfn = needsLfn(name)
         val ctx = openDir(dirFirstCluster)
         val existing = collectShortNames(ctx)
@@ -825,6 +870,28 @@ class FatFileSystem private constructor(
         return true
     }
 
+    /** 原子化单次 32B 写回目录项的新首簇与新大小（防两步写中途崩溃不一致）。 */
+    private fun updateEntryClusterAndSize(dirFirstCluster: Long, name: String, newFirstCluster: Long, newSize: Long): Boolean {
+        val ctx = openDir(dirFirstCluster)
+        val loc = locateEntry(ctx, name) ?: return false
+        val off = dirBufIndexToLogical(ctx, loc.shortPos)
+        val item = reader.read(off, 32)
+        val lo = newFirstCluster.toInt()
+        item[26] = (lo and 0xFF).toByte()
+        item[27] = ((lo shr 8) and 0xFF).toByte()
+        if (bpb.fatType == FatType.FAT32) {
+            val hi = (newFirstCluster shr 16).toInt()
+            item[20] = (hi and 0xFF).toByte()
+            item[21] = ((hi shr 8) and 0xFF).toByte()
+        }
+        item[28] = (newSize and 0xFF).toByte()
+        item[29] = ((newSize shr 8) and 0xFF).toByte()
+        item[30] = ((newSize shr 16) and 0xFF).toByte()
+        item[31] = ((newSize shr 24) and 0xFF).toByte()
+        reader.write(off, item, 0, 32)
+        return true
+    }
+
     /**
      * 目录项写往返自检（零净变更）：在根目录加条目 → 列目录能看到 → 删 → 列不到。
      * 两轮：① 纯 8.3 名（无 LFN）② 长名含小写（触发 LFN 生成 + 长名回读匹配）。
@@ -896,6 +963,7 @@ class FatFileSystem private constructor(
     private fun findEntry(dirFirstCluster: Long, name: String): FsEntry? {
         val list = if (dirFirstCluster < 2) listRoot() else listDir(dirFirstCluster)
         return list.firstOrNull { it.name == name }
+            ?: list.firstOrNull { it.name.equals(name, ignoreCase = true) }
     }
 
     /**
@@ -970,6 +1038,7 @@ class FatFileSystem private constructor(
      * 事务序：先写数据簇 → 再建目录项。返回 true 成功。**调用方负责随后 flush。**
      */
     override fun writeFile(dirFirstCluster: Long, name: String, bytes: ByteArray): Boolean {
+        if (!isValidFatName(name)) return false
         if (findEntry(dirFirstCluster, name) != null) return false
         val firstCluster = allocAndWriteChain(bytes)
         if (firstCluster < 0) return false
@@ -993,8 +1062,10 @@ class FatFileSystem private constructor(
     override fun deleteFile(dirFirstCluster: Long, name: String): Boolean {
         val e = findEntry(dirFirstCluster, name) ?: return false
         if (e.isDirectory) return false
+        // 先抹目录项再释放簇链：崩溃至多产生孤儿簇，绝不留下指向已释放簇的活目录项。
+        if (!removeEntry(dirFirstCluster, e.name)) return false
         if (e.firstCluster >= 2) freeChain(e.firstCluster)
-        return removeEntry(dirFirstCluster, name)
+        return true
     }
 
     /**
@@ -1031,12 +1102,14 @@ class FatFileSystem private constructor(
             return true
         }
 
-        // 簇数变化：先分配新链（失败则完全不动旧数据），成功再释放旧链、改目录项。
+        // 簇数变化：先写新链 → 单次更新目录项指向新链与新大小 → 最后释放旧链。
         val newFirst = allocAndWriteChain(bytes)
         if (newFirst < 0) return false
+        if (!updateEntryClusterAndSize(dirFirstCluster, e.name, newFirst, bytes.size.toLong())) {
+            if (newFirst >= 2) freeChain(newFirst)
+            return false
+        }
         if (e.firstCluster >= 2) freeChain(e.firstCluster)
-        updateEntryFirstCluster(dirFirstCluster, name, newFirst)
-        updateEntrySize(dirFirstCluster, name, bytes.size.toLong())
         return true
     }
 
@@ -1052,13 +1125,15 @@ class FatFileSystem private constructor(
      * 短名 `~N` 消歧由 makeShortName 依现存短名集自动避让，不会撞旧项。
      */
     override fun rename(dirFirstCluster: Long, oldName: String, newName: String): Boolean {
+        if (!isValidFatName(newName)) return false
         if (oldName == newName) return true
         val src = findEntry(dirFirstCluster, oldName) ?: return false
-        if (findEntry(dirFirstCluster, newName) != null) return false
+        val sameIgnoreCase = src.name.equals(newName, ignoreCase = true)
+        if (!sameIgnoreCase && findEntry(dirFirstCluster, newName) != null) return false
         val r = addEntry(dirFirstCluster, newName, src.isDirectory, src.firstCluster, src.size)
         if (!r.ok) return false
-        // 建新成功才拆旧。同目录改名父目录不变，无需动 `..`。
-        removeEntry(dirFirstCluster, oldName)
+        // 建新成功才拆旧（locateEntry 精确匹配优先，仅大小写变化也能准确删除旧项）。
+        removeEntry(dirFirstCluster, src.name)
         return true
     }
 
@@ -1070,6 +1145,7 @@ class FatFileSystem private constructor(
      * 根目录无簇号语义，`..` 一律 0，含 FAT32 根，OS 见 0 即解为根）。
      */
     override fun mkdir(dirFirstCluster: Long, name: String): Long {
+        if (!isValidFatName(name)) return 0L
         if (findEntry(dirFirstCluster, name) != null) return 0L
         val newCluster = allocCluster()
         if (newCluster < 2) return 0L
@@ -1094,16 +1170,35 @@ class FatFileSystem private constructor(
      * （先建后拆）。目标已存在同名则 false。若移动的是目录，其 `..` 项 firstCluster
      * 更新为新父簇（新父为根则 0）——read-modify-write 该目录首簇里的 `..` 项。
      */
+    /** 检查 [candidateDescendant] 是否等于 [ancestorCluster] 或位于其子树内（防止目录移动成环）。 */
+    private fun isSameOrDescendant(ancestorCluster: Long, candidateDescendant: Long): Boolean {
+        if (ancestorCluster < 2 || candidateDescendant < 2) return false
+        var cur = candidateDescendant
+        val visited = HashSet<Long>()
+        while (cur >= 2 && visited.add(cur)) {
+            if (cur == ancestorCluster) return true
+            val ctx = openDir(cur)
+            val dotDot = locateEntry(ctx, "..") ?: break
+            val parent = readFirstCluster(ctx.buf, dotDot.shortPos)
+            if (parent < 2) break
+            cur = parent
+        }
+        return false
+    }
+
     override fun move(srcDirFirstCluster: Long, name: String, dstDirFirstCluster: Long): Boolean {
-        if (srcDirFirstCluster == dstDirFirstCluster) return true
+        val normSrc = if (srcDirFirstCluster < 2 || (bpb.fatType == FatType.FAT32 && srcDirFirstCluster == bpb.rootCluster)) 0L else srcDirFirstCluster
+        val normDst = if (dstDirFirstCluster < 2 || (bpb.fatType == FatType.FAT32 && dstDirFirstCluster == bpb.rootCluster)) 0L else dstDirFirstCluster
+        if (normSrc == normDst) return true
         val src = findEntry(srcDirFirstCluster, name) ?: return false
-        if (findEntry(dstDirFirstCluster, name) != null) return false
-        val r = addEntry(dstDirFirstCluster, name, src.isDirectory, src.firstCluster, src.size)
+        if (src.isDirectory && isSameOrDescendant(src.firstCluster, normDst)) return false
+        if (findEntry(dstDirFirstCluster, src.name) != null) return false
+        val r = addEntry(dstDirFirstCluster, src.name, src.isDirectory, src.firstCluster, src.size)
         if (!r.ok) return false
-        removeEntry(srcDirFirstCluster, name)   // 建新成功才拆旧
+        removeEntry(srcDirFirstCluster, src.name)   // 建新成功才拆旧
         // 移动的是目录：更新其 `..` 指向新父（新父为根则 0）。
         if (src.isDirectory && src.firstCluster >= 2) {
-            val newParent = if (dstDirFirstCluster < 2) 0L else dstDirFirstCluster
+            val newParent = if (normDst < 2) 0L else normDst
             updateEntryFirstCluster(src.firstCluster, "..", newParent)
         }
         return true
@@ -1129,9 +1224,10 @@ class FatFileSystem private constructor(
                 if (!ok) return false   // 子项删失败即中止，不硬删父目录
             }
         }
-        // 已空（或递归清空）：先回收目录簇链，再抹父目录里的目录项。
+        // 已空（或递归清空）：先抹父目录项再释放目录簇链，防崩溃产生悬空目录项。
+        if (!removeEntry(dirFirstCluster, e.name)) return false
         if (dirCluster >= 2) freeChain(dirCluster)
-        return removeEntry(dirFirstCluster, name)
+        return true
     }
 
     companion object {

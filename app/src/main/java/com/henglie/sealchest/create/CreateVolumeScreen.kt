@@ -102,7 +102,6 @@ data class CreateParams(
             password.contentEquals(other.password) &&
             fsType == other.fsType &&
             clusterSize == other.clusterSize &&
-            dynamic == other.dynamic
             dynamic == other.dynamic &&
             randomFill == other.randomFill
     }

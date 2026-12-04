@@ -19,14 +19,15 @@ class NtfsRecordCodec(private val boot: NtfsBoot) {
      * + N 个扇区末原值）。把每扇区最后 2 字节从数组恢复。
      */
     fun applyUsaFixup(buf: ByteArray): Boolean {
+        if (buf.size < 8) return false
         val usaOff = u16(buf, 4)
         val usaCount = u16(buf, 6)
-        if (usaCount < 1) return false
+        if (usaCount < 1 || usaOff < 8 || usaOff + usaCount * 2 > buf.size) return false
         val usn0 = u16(buf, usaOff)                 // 序列号
         // 每扇区末 2 字节应等于 usn0；否则撕裂。逐扇区替换回原值。
         for (i in 1 until usaCount) {
             val sectorEnd = i * boot.bytesPerSector - 2
-            if (sectorEnd + 2 > buf.size) break
+            if (sectorEnd < 0 || sectorEnd + 2 > buf.size) break
             val cur = u16(buf, sectorEnd)
             if (cur != usn0) { /* 撕裂或未初始化，仍尽力恢复 */ }
             val orig = u16(buf, usaOff + i * 2)
@@ -36,16 +37,18 @@ class NtfsRecordCodec(private val boot: NtfsBoot) {
         return true
     }
 
-    /** USA 打签名：递增 USN → 扇区末 2 字节存入 USA 数组 → 扇区末写 USN。 */
+    /** USA 打签名：递增 USN（跳过 NTFS 非法值 0 与 0xFFFF）→ 扇区末 2 字节存入 USA 数组 → 扇区末写 USN。 */
     fun stampUsa(buf: ByteArray) {
+        if (buf.size < 8) return
         val usaOff = u16(buf, 4)
         val usaCount = u16(buf, 6)
-        if (usaOff <= 0 || usaCount <= 0) return
-        val newUsn = (u16(buf, usaOff) + 1) and 0xFFFF
+        if (usaOff < 8 || usaCount < 1 || usaOff + usaCount * 2 > buf.size) return
+        var newUsn = (u16(buf, usaOff) + 1) and 0xFFFF
+        if (newUsn == 0 || newUsn == 0xFFFF) newUsn = 1
         putU16(buf, usaOff, newUsn)
         for (i in 1 until usaCount) {
             val sectorEnd = i * boot.bytesPerSector - 2
-            if (sectorEnd + 1 >= buf.size) break
+            if (sectorEnd < 0 || sectorEnd + 1 >= buf.size) break
             putU16(buf, usaOff + i * 2, u16(buf, sectorEnd))
             putU16(buf, sectorEnd, newUsn)
         }
@@ -66,6 +69,8 @@ class NtfsRecordCodec(private val boot: NtfsBoot) {
         val runsOffset: Int,
         val realSize: Long,
         val recordBuf: ByteArray,
+        val flags: Int = 0,
+        val initializedSize: Long = realSize,
     ) {
         fun residentValue(): ByteArray =
             recordBuf.copyOfRange(residentValueOffset, residentValueOffset + residentValueLength)
@@ -81,12 +86,14 @@ class NtfsRecordCodec(private val boot: NtfsBoot) {
 
         // ---- 属性类型 ----
         const val ATTR_STANDARD_INFO = 0x10L
+        const val ATTR_ATTRIBUTE_LIST = 0x20L
         const val ATTR_FILE_NAME = 0x30L
         const val ATTR_VOLUME_NAME = 0x60L
         const val ATTR_VOLUME_INFO = 0x70L
         const val ATTR_DATA = 0x80L
         const val ATTR_INDEX_ROOT = 0x90L
         const val ATTR_INDEX_ALLOCATION = 0xA0L
+        const val ATTR_BITMAP = 0xB0L
         const val ATTR_END = 0xFFFFFFFFL
 
         // ---- $FILE_NAME 命名空间（偏移 0x41 处 1 字节）----
@@ -164,20 +171,26 @@ class NtfsRecordCodec(private val boot: NtfsBoot) {
                 val nonResident = (rec[off + 8].toInt() and 0xFF) != 0
                 val nameLen = rec[off + 9].toInt() and 0xFF
                 val nameOff = u16(rec, off + 10)
-                val name = if (nameLen > 0) {
+                val attrFlags = u16(rec, off + 12)
+                val name = if (nameLen > 0 && nameOff + nameLen * 2 <= totalLen) {
                     val sb = StringBuilder(nameLen)
                     for (k in 0 until nameLen) sb.append(u16(rec, off + nameOff + k * 2).toChar())
                     sb.toString()
                 } else ""
 
                 if (!nonResident) {
+                    if (totalLen < 0x18) break
                     val valLen = u32(rec, off + 0x10).toInt()
                     val valOff = u16(rec, off + 0x14)
-                    out.add(Attr(type, false, name, off + valOff, valLen, 0, valLen.toLong(), rec))
+                    if (valLen < 0 || valOff + valLen > totalLen) break
+                    out.add(Attr(type, false, name, off + valOff, valLen, 0, valLen.toLong(), rec, attrFlags, valLen.toLong()))
                 } else {
+                    if (totalLen < 0x40) break
                     val runsOff = u16(rec, off + 0x20)
                     val realSize = u64(rec, off + 0x30)
-                    out.add(Attr(type, true, name, 0, 0, off + runsOff, realSize, rec))
+                    val initSize = u64(rec, off + 0x38)
+                    if (runsOff > totalLen) break
+                    out.add(Attr(type, true, name, 0, 0, off + runsOff, realSize, rec, attrFlags, initSize))
                 }
                 off += totalLen
             }
@@ -305,12 +318,14 @@ class NtfsRecordCodec(private val boot: NtfsBoot) {
 
         /** 构建单条索引项字节。末项+无内容时 contentLen=0。 */
         fun buildIndexEntry(fnContent: ByteArray, mftRef: Long,
-                            hasSubnode: Boolean, isLast: Boolean, subnodeVcn: Long = 0): ByteArray {
+                            hasSubnode: Boolean, isLast: Boolean, subnodeVcn: Long = 0,
+                            mftSeq: Long = 1L): ByteArray {
             val contentLen = if (isLast && fnContent.isEmpty()) 0 else fnContent.size
             val bodyLen = 0x10 + contentLen + (if (hasSubnode) 8 else 0)
             val entryLen = align8(bodyLen)
             val entry = ByteArray(entryLen)
-            putU64(entry, 0, mftRef and 0x0000FFFFFFFFFFFFL or (1L shl 48))
+            val seq = if ((mftSeq and 0xFFFFL) == 0L) 1L else (mftSeq and 0xFFFFL)
+            putU64(entry, 0, (mftRef and 0x0000FFFFFFFFFFFFL) or (seq shl 48))
             putU16(entry, 8, entryLen)
             putU16(entry, 10, contentLen)
             var flags = 0
@@ -338,16 +353,15 @@ class NtfsRecordCodec(private val boot: NtfsBoot) {
         }
 
         /**
-         * NTFS COLLATION_FILENAME 比较：逐 UTF-16 码元用 $UpCase 表 upcase 后无符号比较。
-         * 与 [com.henglie.sealchest.fs.NtfsTables.buildUpcaseTable] 造的卷上 $UpCase 表同口径
-         * （ASCII a..z→A..Z，其余 identity），保证排序键与落盘 $UpCase 一致。
-         * 替代 String.compareTo(ignoreCase=true)（后者用 JVM 全 Unicode 大写映射，非 ASCII 名与 NTFS 不一致）。
+         * NTFS COLLATION_FILENAME 比较：逐 UTF-16 码元按卷上 $UpCase 表（未提供时退化为与
+         * [NtfsTables.buildUpcaseTable] 一致的全 BMP Character.toUpperCase）映射后无符号比较，
+         * 保证非 ASCII 大小写字母的 B+ 树排序与 Windows / $UpCase 一致。
          */
-        fun collationCompare(a: String, b: String): Int {
+        fun collationCompare(a: String, b: String, upcaseTable: CharArray? = null): Int {
             val len = minOf(a.length, b.length)
             for (i in 0 until len) {
-                val ca = if (a[i] in 'a'..'z') (a[i].code - 32).toChar() else a[i]
-                val cb = if (b[i] in 'a'..'z') (b[i].code - 32).toChar() else b[i]
+                val ca = if (upcaseTable != null) upcaseTable[a[i].code] else Character.toUpperCase(a[i])
+                val cb = if (upcaseTable != null) upcaseTable[b[i].code] else Character.toUpperCase(b[i])
                 if (ca != cb) return ca.code - cb.code
             }
             return a.length - b.length
@@ -407,18 +421,21 @@ class NtfsRecordCodec(private val boot: NtfsBoot) {
          */
         fun buildFileNameForIndex(mftRefUnused: Long, parentRef: Long, name: String,
                                   realSize: Long, allocSize: Long, isDir: Boolean,
-                                  ns: Int = NS_WIN32): ByteArray {
+                                  ns: Int = NS_WIN32,
+                                  parentSeq: Long = -1L,
+                                  timestamps: LongArray? = null): ByteArray {
             val contentLen = 0x42 + name.length * 2
             val b = ByteArray(contentLen)
-            // 父引用：低 48 位记录号 + 高 16 位父记录序列号。系统记录（<16）序列号 = 记录号
-            //   （rec0 例外=1），运行时新建记录（≥24）序列号=1。根目录(rec5)序列号必为 5，
-            //   否则 chkdsk 校验「$FILE_NAME.parentRef 序列号 == 父目录实际序列号」失败 → 报
-            //   「文件记录段检测到不正确的信息」。父记录号 = parentRef 低 48 位。
             val parentNo = parentRef and 0x0000FFFFFFFFFFFFL
-            val parentSeq = if (parentNo in 1 until 16L) parentNo else 1L
-            putU64(b, 0, parentNo or (parentSeq shl 48))
+            val seq = if (parentSeq > 0L) (parentSeq and 0xFFFFL)
+                      else if (parentNo in 1 until 16L) parentNo else 1L
+            putU64(b, 0, parentNo or (seq shl 48))
             val now = msToNtfsTime(System.currentTimeMillis())
-            putU64(b, 0x08, now); putU64(b, 0x10, now); putU64(b, 0x18, now); putU64(b, 0x20, now)
+            val t0 = if (timestamps != null && timestamps.size >= 4) timestamps[0] else now
+            val t1 = if (timestamps != null && timestamps.size >= 4) timestamps[1] else now
+            val t2 = if (timestamps != null && timestamps.size >= 4) timestamps[2] else now
+            val t3 = if (timestamps != null && timestamps.size >= 4) timestamps[3] else now
+            putU64(b, 0x08, t0); putU64(b, 0x10, t1); putU64(b, 0x18, t2); putU64(b, 0x20, t3)
             putU64(b, 0x28, allocSize)
             putU64(b, 0x30, realSize)
             putU32(b, 0x38, if (isDir) 0x10000000L else 0x20L)  // flags

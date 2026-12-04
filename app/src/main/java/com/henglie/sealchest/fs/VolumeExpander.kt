@@ -82,9 +82,24 @@ object VolumeExpander {
         } ?: throw SecurityException("口令、PIM、PRF 或 keyfile 不正确")
 
         val oldDataSize = volume.volumeSize
-        require(newDataAreaSize > oldDataSize) {
-            "新大小须大于当前：$newDataAreaSize <= $oldDataSize（仅增大不缩小）"
+        val expectedOldTotal = try {
+            require(!volume.isHidden) { "隐藏卷不支持扩展" }
+            require(newDataAreaSize > 0L && newDataAreaSize <= Long.MAX_VALUE - 2L * HEADER_GROUP) {
+                "新大小超出范围：$newDataAreaSize"
+            }
+            require(newDataAreaSize > oldDataSize) {
+                "新大小须大于当前：$newDataAreaSize <= $oldDataSize（仅增大不缩小）"
+            }
+            val expOld = volume.encryptedAreaStart + oldDataSize + HEADER_GROUP
+            require(oldFileSize >= expOld) {
+                "容器文件尾部不完整（文件大小 $oldFileSize < 期望 $expOld），已中止扩展以防破坏数据区"
+            }
+            expOld
+        } catch (t: Throwable) {
+            volume.close()
+            throw t
         }
+        check(expectedOldTotal >= 2L * HEADER_GROUP)
 
         // 校验新总大小不超过合理上限（防溢出 / 超大值打满磁盘）。
         val newTotalSize = HEADER_GROUP + newDataAreaSize + HEADER_GROUP
@@ -120,19 +135,24 @@ object VolumeExpander {
 
             val newBackupOffset = HEADER_GROUP + newDataAreaSize
 
-            // ⑤ 扩文件 + 写新备份头 + 写新主头（提交）。
-            SAFChannelOpener.openReadWrite(resolver, containerUri).use { ch ->
-                // 扩文件到新总大小（追加零字节）。
-                // FileChannel.truncate 只在缩小时生效，扩展需通过写字节实现。
-                if (ch.size() < newTotalSize) {
-                    val pad = ByteBuffer.allocate(1)
-                    ch.write(pad, newTotalSize - 1)
+            // ⑤ 写完整新备份头组（128KB，含末尾随机填充并精确扩展到 newTotalSize）→ force(true)
+            //    → 再写新主头到偏移 0（提交点）→ force(true)。
+            val backupGroup = ByteArray(HEADER_GROUP.toInt())
+            SecureRandom().nextBytes(backupGroup)
+            System.arraycopy(newBackup, 0, backupGroup, 0, HEADER_EFFECTIVE)
+            try {
+                SAFChannelOpener.openReadWrite(resolver, containerUri).use { ch ->
+                    writeAbsolute(ch, newBackupOffset, backupGroup, backupGroup.size)
+                    check(ch.size() >= newTotalSize) {
+                        "扩展后文件长度不足：实际 ${ch.size()} < 期望 $newTotalSize"
+                    }
+                    // 元数据与新备份头先落盘，再提交主头。
+                    ch.force(true)
+                    writeAbsolute(ch, 0L, newPrimary, HEADER_EFFECTIVE)
+                    ch.force(true)
                 }
-                // 写新备份头到新偏移。
-                writeAbsolute(ch, newBackupOffset, newBackup, HEADER_EFFECTIVE)
-                // 写新主头到偏移 0（= 提交点）。
-                writeAbsolute(ch, 0L, newPrimary, HEADER_EFFECTIVE)
-                ch.force(false)
+            } finally {
+                backupGroup.fill(0)
             }
 
             // ⑥ 校验：用原口令重新开主头，确认新 volumeSize 正确。
@@ -179,7 +199,7 @@ object VolumeExpander {
         var pos = offset
         while (bb.hasRemaining()) {
             val n = ch.write(bb, pos)
-            if (n < 0) break
+            if (n <= 0) throw java.io.IOException("写入偏移 $pos 失败（channel 返回 $n）")
             pos += n
         }
     }
@@ -194,7 +214,7 @@ object VolumeExpander {
                 var pos = offset
                 while (bb.hasRemaining()) {
                     val n = ch.read(bb, pos)
-                    if (n < 0) break
+                    if (n <= 0) throw java.io.EOFException("读取偏移 $pos 短读/EOF（remaining=${bb.remaining()}）")
                     pos += n
                 }
                 return buf

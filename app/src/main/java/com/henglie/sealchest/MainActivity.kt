@@ -217,12 +217,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     creating = true
                     createMsg = null
-                    val totalSize = params.sizeBytes + 2L * 131072   // 数据区 + 主/备头组各 128KB
                     createScope.launch {
                         val result = withContext(Dispatchers.IO) {
                             runCatching {
-                                // 预分配到目标总大小：VolumeCreator 要在末尾写备份头。
-                                SAFChannelOpener.openWriteOnly(ctx.contentResolver, uri).use { it.truncate(totalSize) }
+                                // 容器总大小预分配与主/备头组随机填充统一由 VolumeCreator.create 保证。
                                 com.henglie.sealchest.fs.VolumeCreator.create(
                                     resolver = ctx.contentResolver,
                                     containerUri = uri,

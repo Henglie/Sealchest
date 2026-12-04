@@ -30,21 +30,62 @@ class MountForegroundService : Service() {
         /** 通知渠道 id。用 applicationId 防冲突。 */
         private const val CHANNEL_ID = "sealchest_mount"
 
+        private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        // 以下状态一律只在主线程读写，彻底消除 startForegroundService 与 stopService 并发竞态。
+        private var activeInstance: MountForegroundService? = null
+        private var startDispatched: Boolean = false
+        private var foregroundStarted: Boolean = false
+        private var desiredRunning: Boolean = false
+
         /**
-         * 启动前台服务。容器解锁后调。已运行则空转（onStartCommand 重发通知无碍）。
+         * 启动前台服务。容器解锁后调；投递到主线程串行化，若投递执行时容器已上锁则跳过启动。
          * 用 ContextCompat.startForegroundService 兼容 Android 8+。
          */
         fun start(context: Context) {
             val ctx = context.applicationContext
-            val intent = Intent(ctx, MountForegroundService::class.java)
-            androidx.core.content.ContextCompat.startForegroundService(ctx, intent)
+            mainHandler.post {
+                desiredRunning = true
+                if (!MountManager.isMounted) {
+                    desiredRunning = false
+                    return@post
+                }
+                if (activeInstance != null && foregroundStarted) return@post
+                if (!startDispatched) {
+                    startDispatched = true
+                    runCatching {
+                        androidx.core.content.ContextCompat.startForegroundService(
+                            ctx, Intent(ctx, MountForegroundService::class.java)
+                        )
+                    }.onFailure {
+                        startDispatched = false
+                    }
+                }
+            }
         }
 
-        /** 停止前台服务。上锁后调。 */
+        /**
+         * 停止前台服务。绝不在外部直接调 stopService()，防止在 onStartCommand 尚未调用
+         * startForeground() 前把待启动服务拉停触发 ForegroundServiceDidNotStartInTimeException。
+         */
         fun stop(context: Context) {
-            val ctx = context.applicationContext
-            ctx.stopService(Intent(ctx, MountForegroundService::class.java))
+            mainHandler.post {
+                desiredRunning = false
+                val inst = activeInstance
+                if (inst != null && foregroundStarted) {
+                    inst.stopSelfCleanly()
+                }
+                // 若 startDispatched && !foregroundStarted：静候 onStartCommand 先调 startForeground() 后自停。
+            }
         }
+    }
+
+    private fun stopSelfCleanly() {
+        runCatching {
+            androidx.core.app.ServiceCompat.stopForeground(
+                this, androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE
+            )
+        }
+        stopSelf()
     }
 
     override fun onCreate() {
@@ -66,14 +107,13 @@ class MountForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        activeInstance = this
         // Android 8+ 通过 startForegroundService 拉起后必须先调 startForeground，
         // 即使容器已立刻上锁也要先履行前台契约再移除通知并 stopSelf，否则抛 ForegroundServiceDidNotStartInTimeException。
         startForeground(NOTIF_ID, buildNotification())
-        if (!MountManager.isMounted) {
-            androidx.core.app.ServiceCompat.stopForeground(
-                this, androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE
-            )
-            stopSelf()
+        foregroundStarted = true
+        if (!desiredRunning || !MountManager.isMounted) {
+            stopSelfCleanly()
         }
         return START_NOT_STICKY
     }
@@ -122,9 +162,18 @@ class MountForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        foregroundStarted = false
+        startDispatched = false
         // 收尾：取消常驻通知，防上锁后通知残留。
         (getSystemService(NotificationManager::class.java))?.cancel(NOTIF_ID)
+        val shouldRestart = desiredRunning && MountManager.isMounted
         super.onDestroy()
+        if (shouldRestart) {
+            start(applicationContext)
+        }
     }
 
     /**

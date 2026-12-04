@@ -138,6 +138,46 @@ class DataSafetyRegressionTest {
         assertArrayEquals(big, fs.readFile(updated.firstCluster, updated.size, 0, big.size))
     }
 
+    @Test
+    fun fatLargeDirectoryClusterExpansionKeepsAllLfnEntriesVisible() {
+        // 同时覆盖 FAT32（40MB 默认簇）与 FAT16（4MB 小簇，类似隐藏卷），写入 45 个 31 字符 LFN 文件跨多个目录簇，
+        // 验证跨簇扩展后不会在旧簇尾部残留 0x00 目录终止符导致第 32+/第 16+ 文件失踪，且递归 rmdir 可完整回收。
+        for (volSize in longArrayOf(40L * 1024 * 1024, 4L * 1024 * 1024)) {
+            val (_, fs) = buildFat32(volSize)
+            val sub = fs.mkdir(0, "big_lfn_dir")
+            assertTrue("mkdir($volSize) 应成功", sub >= 2)
+            val total = 45
+            for (i in 0 until total) {
+                val name = "long_entry_%03d_verification.dat".format(i)
+                val payload = "fat-expand-$volSize-$i".toByteArray()
+                assertTrue("writeFile($name) @ $volSize 应成功", fs.writeFile(sub, name, payload))
+            }
+            val listed = fs.listDir(sub)
+            assertEquals("volSize=$volSize 扩簇后全部 $total 个长名文件必须完整可见", total, listed.size)
+            val byName = listed.associateBy { it.name }
+            for (i in 0 until total) {
+                val name = "long_entry_%03d_verification.dat".format(i)
+                val entry = byName[name] ?: error("缺少条目 $name @ volSize=$volSize")
+                val expected = "fat-expand-$volSize-$i".toByteArray()
+                val actual = fs.readFile(entry.firstCluster, entry.size, 0, expected.size)
+                assertArrayEquals("条目 $name 内容须逐字节一致", expected, actual)
+            }
+            // 删除跨簇边界上的文件后，再写入一条超长名（200 字符，17 槽），所有现存条目仍须完整可见
+            assertTrue(fs.deleteFile(sub, "long_entry_031_verification.dat"))
+            val veryLong = "x".repeat(196) + ".bin"
+            val veryLongData = "long-name-cross-cluster".toByteArray()
+            assertTrue("200 字符 LFN 写入应成功", fs.writeFile(sub, veryLong, veryLongData))
+            val afterLong = fs.listDir(sub)
+            assertEquals(total, afterLong.size)
+            val vlEntry = afterLong.first { it.name == veryLong }
+            assertArrayEquals(veryLongData, fs.readFile(vlEntry.firstCluster, vlEntry.size, 0, veryLongData.size))
+
+            assertTrue("大目录递归 rmdir 应成功", fs.rmdir(0, "big_lfn_dir", recursive = true))
+            assertTrue("删除后根目录不应残留 big_lfn_dir", fs.listRoot().none { it.name == "big_lfn_dir" })
+            assertTrue("删除后可立即复用同名目录", fs.mkdir(0, "big_lfn_dir") >= 2)
+        }
+    }
+
     // ==================== exFAT 安全回归 ====================
 
     @Test

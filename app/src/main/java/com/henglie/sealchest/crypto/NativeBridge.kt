@@ -128,6 +128,23 @@ object NativeBridge {
 
     // ---------------- 对上层暴露 ----------------
 
+    /** 自测随机填充 JNI 链路（open → block → close），验符号已导出且产出非零密文。 */
+    internal fun selfTestRandomFill(): Boolean {
+        if (!isAvailable) return false
+        val ent = ByteArray(4096)
+        java.security.SecureRandom().nextBytes(ent)
+        seedRandom(ent)
+        val h = nativeRandomFillOpen(1)
+        if (h == 0L) return false
+        return try {
+            val buf = ByteArray(UNIT_SIZE * 2)
+            nativeRandomFillBlock(h, buf, 256L, 2)
+            buf.any { it != 0.toByte() }
+        } finally {
+            nativeRandomFillClose(h)
+        }
+    }
+
     /** native 核心版本串。native 不可用时返回占位串。 */
     fun version(): String =
         if (isAvailable) {

@@ -786,24 +786,15 @@ class FatFileSystem private constructor(
             return AddEntryResult(false, ByteArray(11), "非法文件名: $name")
         }
         val needLfn = needsLfn(name)
-        val ctx = openDir(dirFirstCluster)
+        var ctx = openDir(dirFirstCluster)
         val existing = collectShortNames(ctx)
         val short11 = makeShortName(existing, name, needLfn)
         val checksum = lfnChecksum(short11)
         val lfnEntries = if (needLfn) buildLfnEntries(name, checksum) else emptyList()
         val slotsNeeded = lfnEntries.size + 1
 
-        // 单簇容量检查（防超长名撑爆最小簇）
-        if (slotsNeeded > bytesPerCluster / 32) {
-            return AddEntryResult(false, short11, "条目槽位超单簇容量")
-        }
-
-        val idx = findFreeSlots(ctx.buf, slotsNeeded)
-        val baseLogical: Long
-        val useBuf: Boolean
-        if (idx >= 0) {
-            baseLogical = 0L; useBuf = true
-        } else {
+        var idx = findFreeSlots(ctx.buf, slotsNeeded)
+        while (idx < 0) {
             if (ctx.isFixed) return AddEntryResult(false, short11, "根目录已满（FAT12/16 不可扩）")
             if (ctx.chain.isEmpty()) return AddEntryResult(false, short11, "目录簇链空")
             val newC = allocCluster()
@@ -811,18 +802,28 @@ class FatFileSystem private constructor(
             setNextCluster(ctx.chain.last(), newC)
             // 新簇清零（全 0x00 = 目录结束标记）
             reader.write(clusterToOffset(newC), ByteArray(bytesPerCluster))
-            baseLogical = clusterToOffset(newC); useBuf = false
+            val expanded = ByteArray(ctx.buf.size + bytesPerCluster)
+            System.arraycopy(ctx.buf, 0, expanded, 0, ctx.buf.size)
+            ctx = DirContext(expanded, ctx.chain + newC, false)
+            idx = findFreeSlots(ctx.buf, slotsNeeded)
         }
 
-        fun itemLogical(k: Int): Long =
-            if (useBuf) dirBufIndexToLogical(ctx, idx + k * 32) else baseLogical + k * 32L
+        // 防御性保证：新条目之前绝不允许残留 0x00（FAT End-Of-Directory 标记），
+        // 否则扩簇后的条目会在 0x00 处被本程序及 Windows/Linux FAT 驱动提前截断隐藏。
+        var scan = 0
+        while (scan < idx) {
+            if ((ctx.buf[scan].toInt() and 0xFF) == 0x00) {
+                markDeleted(ctx, scan)
+            }
+            scan += 32
+        }
 
-        // LFN 项（逆序，seq 大在前）→ 短名项
+        // LFN 项（逆序，seq 大在前）→ 短名项（逐项映射逻辑偏移，跨簇安全）
         for (k in lfnEntries.indices) {
-            reader.write(itemLogical(k), lfnEntries[k], 0, 32)
+            reader.write(dirBufIndexToLogical(ctx, idx + k * 32), lfnEntries[k], 0, 32)
         }
         val shortEntry = buildShortEntry(short11, isDir, firstCluster, size)
-        reader.write(itemLogical(lfnEntries.size), shortEntry, 0, 32)
+        reader.write(dirBufIndexToLogical(ctx, idx + lfnEntries.size * 32), shortEntry, 0, 32)
 
         return AddEntryResult(true, short11, null)
     }

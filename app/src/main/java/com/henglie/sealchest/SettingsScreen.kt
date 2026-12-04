@@ -133,7 +133,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             batchScope.launch {
                 val r = withContext(Dispatchers.IO) {
                     com.henglie.sealchest.fs.VolumeBatchTest.runFullBatch(context, uri) { msg ->
-                        batchProgress = msg
+                        batchScope.launch { batchProgress = msg }
                     }
                 }
                 batchRunning = false
@@ -423,9 +423,10 @@ fun SettingsScreen(onBack: () -> Unit) {
 
             SettingsCard(title = "Batch Self-Test / 一键批量自检") {
                 Text(
-                    "Auto-create FAT/exFAT/NTFS x all cluster sizes (27) plus VC feature variants " +
-                        "(keyfile / multi-keyfile / Serpent / Twofish / SHA-256 / PIM / dynamic / hidden, 10) = 37 containers " +
-                        "in a chosen folder, mount each writable and run full read/write cases. Containers stay for desktop VeraCrypt + chkdsk re-verification.",
+                    "快速安全回归（免选目录，9 项）：覆盖 FAT/exFAT/NTFS/隐藏卷读写、中文 0x00/0xE5 文件名、" +
+                        "容器精确总长、改密与双路径救砖、扩卷、NTFS 碎片分配与脏位、exFAT 多簇 NoFatChain、" +
+                        "JNI 口令防污、PFD+GC 压力与导出清缓存。\n" +
+                        "全量批量（选 SAF 目录，42 项）：37 组 FS×全簇/功能矩阵 + 5 项安全专项，容器留盘供桌面 VeraCrypt + chkdsk 复验。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -438,12 +439,37 @@ fun SettingsScreen(onBack: () -> Unit) {
                         Text(batchProgress, style = MaterialTheme.typography.bodySmall)
                     }
                 } else {
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            batchRunning = true
+                            batchResult = null
+                            batchProgress = "准备安全回归快测…"
+                            batchScope.launch {
+                                val r = withContext(Dispatchers.IO) {
+                                    com.henglie.sealchest.fs.VolumeBatchTest.runSafetySuiteQuick(context) { msg ->
+                                        batchScope.launch { batchProgress = msg }
+                                    }
+                                }
+                                batchRunning = false
+                                batchResult = r.summary()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("一键安全回归快测（免选目录）") }
                     OutlinedButton(
                         onClick = { batchDirLauncher.launch(null) },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Choose folder & start / 选择文件夹开始") }
+                    ) { Text("选择 SAF 目录跑全量 42 项（留盘复验）") }
                 }
                 if (batchResult != null) {
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("sealchest_selftest", batchResult!!))
+                            android.widget.Toast.makeText(context, "已复制测试报告", android.widget.Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("复制测试报告") }
                     Text(
                         batchResult!!,
                         style = MaterialTheme.typography.bodySmall,
